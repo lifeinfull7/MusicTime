@@ -2,7 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- 强制剥离任何依赖可能合并进来的联网权限，确保 100% 纯离线 -->
+    <!-- 强制移除任何依赖库可能带入的网络权限，确保 100% 纯离线 -->
     <uses-permission android:name="android.permission.INTERNET" tools:node="remove" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" tools:node="remove" />
 
@@ -45,7 +45,7 @@
             android:name=".MusicTileService"
             android:exported="true"
             android:icon="@drawable/ic_music_note"
-            android:label="@string/tile_label"
+            android:label="@string/app_name"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE" />

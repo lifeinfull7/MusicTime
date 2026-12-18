@@ -15,6 +15,7 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 
 class LyricOverlayService : Service() {
 
@@ -23,6 +24,10 @@ class LyricOverlayService : Service() {
         const val ACTION_UPDATE_TEXT = "com.musictime.player.OVERLAY_UPDATE_TEXT"
         const val ACTION_UPDATE_STYLE = "com.musictime.player.OVERLAY_UPDATE_STYLE"
         const val EXTRA_TEXT = "extra_text"
+
+        @Volatile
+        var isShowing: Boolean = false
+            private set
     }
 
     private var windowManager: WindowManager? = null
@@ -32,7 +37,7 @@ class LyricOverlayService : Service() {
     private var params: WindowManager.LayoutParams? = null
     private var isLocked = false
     private var textSizeSp = 16f
-    private var boxWidthPx = 820
+    private var boxWidthPx = 860
     private var boxHeightPx = WindowManager.LayoutParams.WRAP_CONTENT
     private lateinit var store: LocalStore
 
@@ -63,7 +68,11 @@ class LyricOverlayService : Service() {
     }
 
     private fun showOverlay() {
-        if (!Settings.canDrawOverlays(this)) return
+        if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, getString(R.string.grant_overlay_permission), Toast.LENGTH_SHORT).show()
+            stopSelf()
+            return
+        }
 
         val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -150,6 +159,7 @@ class LyricOverlayService : Service() {
         setupDragListener()
 
         windowManager?.addView(rootView, params)
+        isShowing = true
     }
 
     private fun miniBtn(label: String, onClick: (View) -> Unit): TextView {
@@ -164,13 +174,13 @@ class LyricOverlayService : Service() {
 
     private fun applyThemeBackground() {
         val preset = MusicThemes.PRESETS.getOrElse(store.themeIndex) { MusicThemes.PRESETS.first() }
-        val startWithAlpha = (preset.startColor and 0x00FFFFFF) or (0xCC shl 24)
-        val endWithAlpha = (preset.endColor and 0x00FFFFFF) or (0xCC shl 24)
+        val startWithAlpha = (preset.accent and 0x00FFFFFF) or (0xD8 shl 24)
+        val endWithAlpha = (preset.accentEnd and 0x00FFFFFF) or (0xD8 shl 24)
         val bg = GradientDrawable(
             GradientDrawable.Orientation.LEFT_RIGHT,
             intArrayOf(startWithAlpha, endWithAlpha)
         ).apply {
-            cornerRadius = 28f
+            cornerRadius = 32f
         }
         rootView?.background = bg
     }
@@ -213,6 +223,7 @@ class LyricOverlayService : Service() {
             runCatching { windowManager?.removeView(it) }
         }
         rootView = null
+        isShowing = false
         stopSelf()
     }
 

@@ -1,15 +1,13 @@
-# 音乐时光 (MusicTime)
+# 音乐时光 (MusicTime) v2.1
 
-纯无网络、不抢音频焦点、支持与抖音 / TikTok / YouTube / Bilibili 同时播放且不被打断的本地离线安卓音乐播放器。
+纯无网络、不抢音频焦点、支持与抖音 / TikTok / YouTube / Bilibili 同时播放且不被打断的本地离线音乐播放器。
 
-## 上传到 GitHub 自动打包步骤
-1. 新建仓库 `MusicTime`。
-2. 在 Codespaces 中上传 `MusicTime-Android.zip`，执行：
-   ```bash
-   unzip -o MusicTime-Android.zip
-   rm -f MusicTime-Android.zip
-   git add .
-   git commit -m "Init MusicTime v1.0"
-   git push origin main
-   ```
-3. 打开仓库 **Actions -> Build MusicTime APK**，等待绿灯后在 **Artifacts** 下载 `MusicTime-Release-APK`，**先解压再安装** `app-release.apk`。
+## v2.1 更新内容
+- 快捷设置面板（下拉控制中心）磁贴改为**直接打开「音乐时光」App 主界面**（不再切换桌面歌词），名称显示为「音乐时光 / 音樂時光 / MusicTime」。
+- 桌面歌词功能完整保留：仍可在 App 播放页右上角、设置菜单或系统顶部媒体控制卡片中一键开关。
+
+## v2.0 核心特性
+- 仿 Lark Player 双列大文件夹卡片视图 + 顶部胶囊标签栏 + 右侧 A-Z 索引栏 + 底部悬浮播放条 + 全屏大封面播放页
+- 原生 MediaSessionCompat + MediaStyle，直接进入系统控制中心独立媒体播放卡片
+- 快捷歌单按钮（♥️ ⭐ 🌙 🎹 ☀️）直接写入后台服务，点击即高亮变色
+- 0%–200% 独立音量滑块 + 均衡器 + 低音增强 + 防压低音量通道（USAGE_GAME）

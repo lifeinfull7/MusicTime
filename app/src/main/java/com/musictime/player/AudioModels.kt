@@ -36,20 +36,68 @@ enum class SortMode(val labelResId: Int) {
 data class ThemePreset(
     val id: Int,
     val nameResId: Int,
-    val startColor: Int,
-    val endColor: Int,
-    val accentColor: Int
+    val pageBg: Int,
+    val playerBgTop: Int,
+    val playerBgBottom: Int,
+    val accent: Int,
+    val accentEnd: Int,
+    val miniBarBg: Int,
+    val textPrimary: Int,
+    val textSecondary: Int,
+    val isDark: Boolean = false
 )
 
 object MusicThemes {
     val PRESETS = listOf(
-        ThemePreset(0, R.string.theme_aurora, 0xFF6A11CB.toInt(), 0xFF2575FC.toInt(), 0xFF8E54E9.toInt()),
-        ThemePreset(1, R.string.theme_sakura, 0xFFFF758C.toInt(), 0xFFFF7EB3.toInt(), 0xFFFF5E7E.toInt()),
-        ThemePreset(2, R.string.theme_sky, 0xFF00C6FB.toInt(), 0xFF005BEA.toInt(), 0xFF1CB5E0.toInt()),
-        ThemePreset(3, R.string.theme_forest, 0xFF11998E.toInt(), 0xFF38EF7D.toInt(), 0xFF28C76F.toInt()),
-        ThemePreset(4, R.string.theme_sunset, 0xFFFF512F.toInt(), 0xFFF09819.toInt(), 0xFFFF7B00.toInt()),
-        ThemePreset(5, R.string.theme_ocean, 0xFF141E30.toInt(), 0xFF243B55.toInt(), 0xFF4A90E2.toInt()),
-        ThemePreset(6, R.string.theme_gold, 0xFF232526.toInt(), 0xFF414345.toInt(), 0xFFFFD700.toInt())
+        // 0: 暖阳桃 (仿 Lark Player 文件夹页暖色调)
+        ThemePreset(
+            0, R.string.theme_peach,
+            0xFFFDF1E8.toInt(), 0xFFD9F7FA.toInt(), 0xFFC8EEFF.toInt(),
+            0xFFFF7A45.toInt(), 0xFFFF9A62.toInt(), 0xFFE3F7FA.toInt(),
+            0xFF1F2329.toInt(), 0xFF6B7280.toInt(), false
+        ),
+        // 1: 青空冰 (仿 Lark Player 播放页浅蓝)
+        ThemePreset(
+            1, R.string.theme_sky,
+            0xFFEAF7FA.toInt(), 0xFFD2F3F8.toInt(), 0xFFEAF8FD.toInt(),
+            0xFF0A3264.toInt(), 0xFF1A73E8.toInt(), 0xFFD5F1F8.toInt(),
+            0xFF0E2540.toInt(), 0xFF53708F.toInt(), false
+        ),
+        // 2: 极光紫
+        ThemePreset(
+            2, R.string.theme_aurora,
+            0xFFF4EFFC.toInt(), 0xFFEBE2FB.toInt(), 0xFFDFE8FF.toInt(),
+            0xFF6A11CB.toInt(), 0xFF2575FC.toInt(), 0xFFE5DCFA.toInt(),
+            0xFF1D1833.toInt(), 0xFF665D82.toInt(), false
+        ),
+        // 3: 樱花粉
+        ThemePreset(
+            3, R.string.theme_sakura,
+            0xFFFFF0F4.toInt(), 0xFFFFE1EA.toInt(), 0xFFFFF3E8.toInt(),
+            0xFFFF5E7E.toInt(), 0xFFFF92A5.toInt(), 0xFFFFE0EA.toInt(),
+            0xFF331822.toInt(), 0xFF825A69.toInt(), false
+        ),
+        // 4: 翠绿林
+        ThemePreset(
+            4, R.string.theme_forest,
+            0xFFEEFBF5.toInt(), 0xFFDCF6EB.toInt(), 0xFFEAFCEB.toInt(),
+            0xFF11998E.toInt(), 0xFF38C97E.toInt(), 0xFFD8F3E8.toInt(),
+            0xFF123026.toInt(), 0xFF4F7568.toInt(), false
+        ),
+        // 5: 深海靛
+        ThemePreset(
+            5, R.string.theme_ocean,
+            0xFF0F1B2D.toInt(), 0xFF0D213F.toInt(), 0xFF16325C.toInt(),
+            0xFF4A90E2.toInt(), 0xFF6AC6FF.toInt(), 0xFF182B47.toInt(),
+            0xFFF3F6FA.toInt(), 0xFFA2B3C8.toInt(), true
+        ),
+        // 6: 鎏金黑
+        ThemePreset(
+            6, R.string.theme_gold,
+            0xFF18181B.toInt(), 0xFF1F1F24.toInt(), 0xFF2B2820.toInt(),
+            0xFFEAB308.toInt(), 0xFFFDE047.toInt(), 0xFF242429.toInt(),
+            0xFFF9FAFB.toInt(), 0xFFA1A1AA.toInt(), true
+        )
     )
 }
 
@@ -80,6 +128,10 @@ class LocalStore(context: Context) {
         get() = prefs.getInt("bass_boost", 0)
         set(v) = prefs.edit().putInt("bass_boost", v).apply()
 
+    var playMode: Int // 0=列表循环, 1=单曲循环, 2=随机
+        get() = prefs.getInt("play_mode", 0)
+        set(v) = prefs.edit().putInt("play_mode", v).apply()
+
     var totalPlaySeconds: Long
         get() = prefs.getLong("total_play_sec", 0L)
         set(v) = prefs.edit().putLong("total_play_sec", v).apply()
@@ -101,7 +153,7 @@ class LocalStore(context: Context) {
         set(v) = prefs.edit().putInt("overlay_y", v).apply()
 
     var overlayWidth: Int
-        get() = prefs.getInt("overlay_w", 820)
+        get() = prefs.getInt("overlay_w", 860)
         set(v) = prefs.edit().putInt("overlay_w", v).apply()
 
     var overlayHeight: Int
@@ -125,6 +177,10 @@ class LocalStore(context: Context) {
     fun getRecentIds(): List<String> = loadStringList("recent_ids")
 
     fun getPlaylistIds(tag: PlaylistTag): Set<String> = loadStringList("pl_${tag.key}").toSet()
+
+    fun isInPlaylist(tag: PlaylistTag, trackId: String): Boolean {
+        return getPlaylistIds(tag).contains(trackId)
+    }
 
     fun togglePlaylistTag(tag: PlaylistTag, trackId: String): Boolean {
         val current = getPlaylistIds(tag).toMutableList()
@@ -163,6 +219,7 @@ class LocalStore(context: Context) {
         root.put("size_scale", sizeScaleMode)
         root.put("volume_percent", volumePercent)
         root.put("bass_boost", bassBoostStrength)
+        root.put("play_mode", playMode)
         root.put("total_play_sec", totalPlaySeconds)
         root.put("app_open_sec", appOpenSeconds)
 
@@ -193,6 +250,7 @@ class LocalStore(context: Context) {
         if (root.has("size_scale")) ed.putInt("size_scale", root.getInt("size_scale"))
         if (root.has("volume_percent")) ed.putInt("volume_percent", root.getInt("volume_percent"))
         if (root.has("bass_boost")) ed.putInt("bass_boost", root.getInt("bass_boost"))
+        if (root.has("play_mode")) ed.putInt("play_mode", root.getInt("play_mode"))
         if (root.has("total_play_sec")) ed.putLong("total_play_sec", root.getLong("total_play_sec"))
         if (root.has("app_open_sec")) ed.putLong("app_open_sec", root.getLong("app_open_sec"))
 
