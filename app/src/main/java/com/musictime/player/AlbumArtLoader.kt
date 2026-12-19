@@ -114,9 +114,9 @@ object AlbumArtLoader {
                 if (hsv[1] > 0.16f && hsv[2] in 0.14f..0.95f) {
                     val idx = ((hsv[0] / 10f).toInt()).coerceIn(0, 35)
                     buckets[idx]++
-                    rSum[idx] += r
-                    gSum[idx] += g
-                    bSum[idx] += b
+                    rSum[idx] = rSum[idx] + r.toLong()
+                    gSum[idx] = gSum[idx] + g.toLong()
+                    bSum[idx] = bSum[idx] + b.toLong()
                 }
             }
         }
