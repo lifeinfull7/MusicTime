@@ -8,53 +8,61 @@ import android.widget.FrameLayout
 import kotlin.math.abs
 
 class DirectionalSwipeHost(context: Context) : FrameLayout(context) {
-    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
-    private val detectSlop = (touchSlop * 0.45f).coerceAtLeast(6f)
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+    // Decide direction early (~35% of touchSlop) BEFORE ViewPager2 reaches its own touchSlop,
+    // while keeping ViewPager2 unblocked on ACTION_DOWN so light horizontal flicks always work!
+    private val detectSlop = (touchSlop * 0.35f).coerceAtLeast(6f)
     private var startX = 0f
     private var startY = 0f
-    private var gestureLocked = false
+    private var lockedAxis = 0 // 0 = undecided, 1 = horizontal, 2 = vertical
 
-    var activeScrollableProvider: (() -> View?)? = null
+    private fun canVisibleChildScrollVertically(rawDy: Float): Boolean {
+        val dir = if (rawDy > 0f) -1 else 1
+        for (i in 0 until childCount) {
+            val child = getChildAt(i)
+            if (child.visibility == View.VISIBLE) {
+                if (child.canScrollVertically(dir) || child.canScrollVertically(-dir)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
 
-    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 startX = ev.x
                 startY = ev.y
-                gestureLocked = false
-                // Do NOT block ViewPager2 on ACTION_DOWN so horizontal swipes receive every pixel from start!
+                lockedAxis = 0
                 parent?.requestDisallowInterceptTouchEvent(false)
             }
             MotionEvent.ACTION_MOVE -> {
-                if (!gestureLocked) {
-                    val dx = ev.x - startX
-                    val dy = ev.y - startY
-                    val adx = abs(dx)
-                    val ady = abs(dy)
-                    if (adx > detectSlop || ady > detectSlop) {
-                        gestureLocked = true
-                        val child = activeScrollableProvider?.invoke()
-                        val canScrollVert = if (child != null) {
-                            val dir = if (dy > 0f) -1 else 1
-                            child.canScrollVertically(dir) || child.canScrollVertically(-dir)
-                        } else {
-                            true
-                        }
-                        if (ady > adx * 1.15f && canScrollVert) {
-                            // Clear vertical gesture -> lock ViewPager2 out so list never drifts sideways
+                if (lockedAxis == 0) {
+                    val rawDx = ev.x - startX
+                    val rawDy = ev.y - startY
+                    val dx = abs(rawDx)
+                    val dy = abs(rawDy)
+                    if (dx > detectSlop || dy > detectSlop) {
+                        if (dy > dx * 1.2f && canVisibleChildScrollVertically(rawDy)) {
+                            // Clear vertical scroll on a scrollable list -> lock out ViewPager2
+                            lockedAxis = 2
                             parent?.requestDisallowInterceptTouchEvent(true)
                         } else {
-                            // Horizontal (or non-scrollable list) -> let ViewPager2 switch pages effortlessly
+                            // Horizontal swipe (or non-scrollable short list) -> let ViewPager2 flip effortlessly
+                            lockedAxis = 1
                             parent?.requestDisallowInterceptTouchEvent(false)
                         }
                     }
+                } else if (lockedAxis == 2) {
+                    parent?.requestDisallowInterceptTouchEvent(true)
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                gestureLocked = false
+                lockedAxis = 0
                 parent?.requestDisallowInterceptTouchEvent(false)
             }
         }
-        return super.onInterceptTouchEvent(ev)
+        return super.dispatchTouchEvent(ev)
     }
 }

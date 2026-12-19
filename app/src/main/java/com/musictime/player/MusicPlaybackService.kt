@@ -12,7 +12,16 @@ import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.database.ContentObserver
 import android.graphics.Bitmap
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import java.nio.ByteOrder
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
 import android.media.audiofx.BassBoost
 import android.media.audiofx.Equalizer
 import android.media.audiofx.LoudnessEnhancer
@@ -39,8 +48,6 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
-import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicLong
 
 @OptIn(UnstableApi::class)
 class MusicPlaybackService : Service() {
@@ -96,11 +103,6 @@ class MusicPlaybackService : Service() {
     private var lastObservedSysVolume: Int = -1
     private var audioManager: AudioManager? = null
     private var isForegroundStarted: Boolean = false
-    private val tailScanExecutor = Executors.newSingleThreadExecutor()
-    private val tailScanSeq = AtomicLong(0L)
-    @Volatile private var currentTrackTrimEndMs: Long = -1L
-    @Volatile private var tailScannedTrackId: String? = null
-    private var tailTrimTriggeredForTrack: Boolean = false
 
     // A-B Loop state
     var abStartMs: Long = -1L
@@ -117,6 +119,15 @@ class MusicPlaybackService : Service() {
     var onServiceStoppedListener: (() -> Unit)? = null
 
     private var fadeRunnable: Runnable? = null
+
+    // Pure noise-free tail-silence detector (background MediaExtractor/MediaCodec, zero DSP on playback!)
+    private val tailExecutor = Executors.newSingleThreadExecutor()
+    private val tailScanToken = AtomicInteger(0)
+    private val tailTrimCache = ConcurrentHashMap<String, Long>()
+    @Volatile private var currentTailTrackId: String? = null
+    @Volatile private var currentTailTrimEndMs: Long = -1L
+    private var tailScanRequestedForId: String? = null
+    private var tailTrimFiredTrackId: String? = null
 
     private fun handleSystemVolumeChanged() {
         val am = audioManager ?: return
@@ -156,7 +167,7 @@ class MusicPlaybackService : Service() {
         }
     }
 
-    // Fast 150ms A-B loop, glitch-free PCM tail-silence skip, and volume poll fallback
+    // Fast 150ms A-B loop, pure noise-free tail-silence transition, and volume poll fallback
     private val abCheckRunnable = object : Runnable {
         override fun run() {
             if (::player.isInitialized && player.isPlaying) {
@@ -164,15 +175,13 @@ class MusicPlaybackService : Service() {
                 if (isAbActive && pos >= abEndMs) {
                     player.seekTo(abStartMs)
                 } else if (store.gaplessSkipSilenceEnabled && !isAbActive) {
-                    val trimEnd = currentTrackTrimEndMs
-                    if (trimEnd > 0L && pos < trimEnd - 1500L) {
-                        tailTrimTriggeredForTrack = false
-                    } else if (!tailTrimTriggeredForTrack && trimEnd > 0L && pos >= trimEnd) {
-                        tailTrimTriggeredForTrack = true
+                    val trId = currentTrack?.id
+                    val trimMs = currentTailTrimEndMs
+                    if (trId != null && trId == currentTailTrackId && trimMs > 0L && pos >= trimMs) {
                         if (player.repeatMode == Player.REPEAT_MODE_ONE) {
                             player.seekTo(0L)
-                            tailTrimTriggeredForTrack = false
-                        } else if (mutableQueue.size > 1) {
+                        } else if (tailTrimFiredTrackId != trId && player.hasNextMediaItem()) {
+                            tailTrimFiredTrackId = trId
                             player.seekToNextMediaItem()
                         }
                     }
@@ -180,37 +189,6 @@ class MusicPlaybackService : Service() {
                 handleSystemVolumeChanged()
             }
             mainHandler.postDelayed(this, 150L)
-        }
-    }
-
-    private fun scheduleTailSilenceScan(track: Track, knownDurationMs: Long = 0L) {
-        currentTrackTrimEndMs = -1L
-        tailTrimTriggeredForTrack = false
-        if (!store.gaplessSkipSilenceEnabled) {
-            tailScannedTrackId = null
-            return
-        }
-        val dur = when {
-            knownDurationMs > 0L -> knownDurationMs
-            track.durationMs > 0L -> track.durationMs
-            else -> 0L
-        }
-        if (dur < 20_000L) {
-            tailScannedTrackId = null
-            return
-        }
-        tailScannedTrackId = track.id
-        val token = tailScanSeq.incrementAndGet()
-        tailScanExecutor.execute {
-            val trimmed = TailSilenceDetector.detectTrimEndMs(
-                context = this,
-                uri = track.uri,
-                durationMs = dur,
-                isCancelled = { tailScanSeq.get() != token }
-            )
-            if (tailScanSeq.get() == token && currentTrack?.id == track.id) {
-                currentTrackTrimEndMs = trimmed
-            }
         }
     }
 
@@ -269,7 +247,6 @@ class MusicPlaybackService : Service() {
                 }
 
                 override fun onSeekTo(pos: Long) {
-                    tailTrimTriggeredForTrack = false
                     player.seekTo(pos)
                     updatePlaybackState()
                 }
@@ -314,7 +291,7 @@ class MusicPlaybackService : Service() {
                     if (playbackState == Player.STATE_READY) {
                         val tr = currentTrack
                         val dur = player.duration
-                        if (tr != null && dur > 20_000L && dur != C.TIME_UNSET && tailScannedTrackId != tr.id && store.gaplessSkipSilenceEnabled) {
+                        if (tr != null && dur > 15_000L && dur != C.TIME_UNSET && tailScanRequestedForId != tr.id) {
                             scheduleTailSilenceScan(tr, dur)
                         }
                         updateMediaMetadata()
@@ -411,14 +388,161 @@ class MusicPlaybackService : Service() {
             player.skipSilenceEnabled = false
         }
         if (enabled) {
-            currentTrack?.let { tr ->
-                val dur = if (::player.isInitialized && player.duration > 0L && player.duration != C.TIME_UNSET) player.duration else tr.durationMs
+            val tr = currentTrack
+            val dur = if (::player.isInitialized && player.duration > 0L && player.duration != C.TIME_UNSET) {
+                player.duration
+            } else {
+                tr?.durationMs ?: 0L
+            }
+            if (tr != null && dur > 15_000L && currentTailTrackId != tr.id) {
                 scheduleTailSilenceScan(tr, dur)
             }
-        } else {
-            tailScanSeq.incrementAndGet()
-            currentTrackTrimEndMs = -1L
-            tailScannedTrackId = null
+        }
+    }
+
+    private fun scheduleTailSilenceScan(track: Track, knownDurationMs: Long) {
+        if (!store.gaplessSkipSilenceEnabled || knownDurationMs <= 15_000L) return
+        tailScanRequestedForId = track.id
+        val cached = tailTrimCache[track.id]
+        if (cached != null) {
+            currentTailTrackId = track.id
+            currentTailTrimEndMs = cached
+            return
+        }
+        val token = tailScanToken.incrementAndGet()
+        tailExecutor.execute {
+            val trimMs = detectTrailingSilenceEndMs(track, knownDurationMs, token)
+            if (token == tailScanToken.get() && currentTrack?.id == track.id) {
+                tailTrimCache[track.id] = trimMs
+                currentTailTrackId = track.id
+                currentTailTrimEndMs = trimMs
+            }
+        }
+    }
+
+    private fun detectTrailingSilenceEndMs(track: Track, durationMs: Long, token: Int): Long {
+        if (durationMs <= 15_000L) return -1L
+        val scanWindowMs = 25_000L.coerceAtMost(durationMs / 2L)
+        val scanStartMs = (durationMs - scanWindowMs).coerceAtLeast(0L)
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        return try {
+            extractor.setDataSource(this, track.uri, null)
+            var audioIdx = -1
+            var audioFormat: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME) ?: ""
+                if (mime.startsWith("audio/")) {
+                    audioIdx = i
+                    audioFormat = fmt
+                    break
+                }
+            }
+            if (audioIdx < 0 || audioFormat == null) return -1L
+            val mime = audioFormat.getString(MediaFormat.KEY_MIME) ?: return -1L
+            extractor.selectTrack(audioIdx)
+            extractor.seekTo(scanStartMs * 1000L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+
+            codec = MediaCodec.createDecoderByType(mime).apply {
+                configure(audioFormat, null, null, 0)
+                start()
+            }
+
+            val info = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+            var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
+            var sawAudible = false
+            var lastAudibleUs = -1L
+            val startWall = System.currentTimeMillis()
+            var loops = 0
+
+            while (!outputDone && loops < 2400 && (System.currentTimeMillis() - startWall) < 1500L) {
+                if (token != tailScanToken.get()) return -1L
+                loops++
+
+                if (!inputDone) {
+                    val inIdx = codec.dequeueInputBuffer(5_000L)
+                    if (inIdx >= 0) {
+                        val inBuf = codec.getInputBuffer(inIdx)
+                        if (inBuf != null) {
+                            val sampleSize = extractor.readSampleData(inBuf, 0)
+                            if (sampleSize < 0) {
+                                codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                inputDone = true
+                            } else {
+                                val pts = extractor.sampleTime.coerceAtLeast(0L)
+                                codec.queueInputBuffer(inIdx, 0, sampleSize, pts, 0)
+                                extractor.advance()
+                            }
+                        }
+                    }
+                }
+
+                val outIdx = codec.dequeueOutputBuffer(info, 5_000L)
+                when {
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val outFmt = codec.outputFormat
+                        if (outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                            pcmEncoding = outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                        }
+                    }
+                    outIdx >= 0 -> {
+                        val outBuf = codec.getOutputBuffer(outIdx)
+                        if (outBuf != null && info.size > 0) {
+                            val dup = outBuf.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+                            dup.position(info.offset)
+                            dup.limit(info.offset + info.size)
+                            var peak = 0
+                            if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
+                                var posB = info.offset
+                                val endB = info.offset + info.size - 4
+                                while (posB <= endB) {
+                                    val s = (abs(dup.getFloat(posB)) * 32767f).toInt()
+                                    if (s > peak) peak = s
+                                    if (peak > 140) break
+                                    posB += 16
+                                }
+                            } else {
+                                var posB = info.offset
+                                val endB = info.offset + info.size - 2
+                                while (posB <= endB) {
+                                    val raw = dup.getShort(posB).toInt()
+                                    val s = if (raw == Short.MIN_VALUE.toInt()) 32767 else abs(raw)
+                                    if (s > peak) peak = s
+                                    if (peak > 140) break
+                                    posB += 8
+                                }
+                            }
+                            if (peak > 140) {
+                                sawAudible = true
+                                if (info.presentationTimeUs > lastAudibleUs) {
+                                    lastAudibleUs = info.presentationTimeUs
+                                }
+                            }
+                        }
+                        codec.releaseOutputBuffer(outIdx, false)
+                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            outputDone = true
+                        }
+                    }
+                }
+            }
+
+            if (!sawAudible || lastAudibleUs <= 0L) return -1L
+            val trimEndMs = (lastAudibleUs / 1000L) + 500L
+            if (trimEndMs > scanStartMs + 500L && trimEndMs < durationMs - 1_200L) {
+                trimEndMs
+            } else {
+                -1L
+            }
+        } catch (_: Throwable) {
+            -1L
+        } finally {
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            runCatching { extractor.release() }
         }
     }
 
@@ -714,7 +838,18 @@ class MusicPlaybackService : Service() {
     private fun handleNewTrack(track: Track) {
         if (::player.isInitialized && player.skipSilenceEnabled) player.skipSilenceEnabled = false
         currentTrack = track
-        scheduleTailSilenceScan(track)
+        tailTrimFiredTrackId = null
+        tailScanRequestedForId = null
+        currentTailTrackId = track.id
+        currentTailTrimEndMs = -1L
+        val dur = if (::player.isInitialized && player.duration > 0L && player.duration != C.TIME_UNSET) {
+            player.duration
+        } else {
+            track.durationMs
+        }
+        if (dur > 15_000L) {
+            scheduleTailSilenceScan(track, dur)
+        }
         store.lastTrackId = track.id
         store.incrementPlayCount(track.id)
         val theme = MusicThemes.PRESETS.getOrElse(store.themeIndex) { MusicThemes.PRESETS.first() }
@@ -959,6 +1094,8 @@ class MusicPlaybackService : Service() {
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onDestroy() {
+        tailScanToken.incrementAndGet()
+        runCatching { tailExecutor.shutdownNow() }
         store.flushStatsNow()
         runCatching { unregisterReceiver(systemVolumeReceiver) }
         runCatching { contentResolver.unregisterContentObserver(volumeContentObserver) }
@@ -973,8 +1110,6 @@ class MusicPlaybackService : Service() {
             mediaSession.isActive = false
             mediaSession.release()
         }
-        tailScanSeq.incrementAndGet()
-        runCatching { tailScanExecutor.shutdownNow() }
         runCatching { player.release() }
         super.onDestroy()
     }
