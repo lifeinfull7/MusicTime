@@ -19,6 +19,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.Parcelable
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.Settings
@@ -32,6 +33,8 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
@@ -222,30 +225,37 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
-        val subBackBar = LinearLayout(this@MainActivity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(4), dp(10), dp(6))
-            visibility = View.GONE
-        }
-        val subBackBtn = ImageView(this@MainActivity).apply {
-            setImageResource(R.drawable.ic_back)
-            setPadding(dp(6), dp(6), dp(10), dp(6))
-            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
-            setOnClickListener { stepBackInTab(tabIndex) }
-        }
-        val subBackTitle = TextView(this@MainActivity).apply {
-            typeface = Typeface.DEFAULT_BOLD
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, scaledSp(16f))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
         val swipeHost = DirectionalSwipeHost(this@MainActivity).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
 
         inner class LayerView(val key: String) {
+            val container = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            }
+            val subBackBar = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(10), dp(4), dp(10), dp(6))
+                visibility = View.GONE
+            }
+            val subBackBtn = ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_back)
+                setPadding(dp(6), dp(6), dp(10), dp(6))
+                layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+                setOnClickListener { stepBackInTab(tabIndex) }
+            }
+            val subBackTitle = TextView(this@MainActivity).apply {
+                typeface = Typeface.DEFAULT_BOLD
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, scaledSp(16f))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
             val adapter = LibraryAdapter(
                 context = this@MainActivity,
                 onFolderClick = { card ->
@@ -319,14 +329,25 @@ class MainActivity : AppCompatActivity() {
                 setPadding(dp(10), dp(2), dp(4), dp(12))
                 clipToPadding = false
                 itemAnimator = null
-                layoutParams = FrameLayout.LayoutParams(
+                layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
+                    0,
+                    1f
                 )
             }
-            var savedPos: Int = RecyclerView.NO_POSITION
-            var savedOffset: Int = 0
+            var savedLayoutState: Parcelable? = null
             var hasRendered: Boolean = false
+            var renderedThemeId: String = ""
+            var renderedScaleMode: Int = -1
+            var renderedTrackCount: Int = -1
+            var renderedSelectionMode: Boolean = false
+
+            init {
+                subBackBar.addView(subBackBtn)
+                subBackBar.addView(subBackTitle)
+                container.addView(subBackBar)
+                container.addView(recycler)
+            }
         }
 
         private val layerMap = LinkedHashMap<String, LayerView>()
@@ -336,8 +357,8 @@ class MainActivity : AppCompatActivity() {
         private fun getOrCreateLayer(key: String): LayerView {
             return layerMap.getOrPut(key) {
                 LayerView(key).also { lv ->
-                    lv.recycler.visibility = View.INVISIBLE
-                    swipeHost.addView(lv.recycler)
+                    lv.container.visibility = View.INVISIBLE
+                    swipeHost.addView(lv.container)
                 }
             }
         }
@@ -347,23 +368,18 @@ class MainActivity : AppCompatActivity() {
         fun switchToLayer(targetKey: String, dropKey: String? = null) {
             if (activeKey != targetKey && dropKey == null) {
                 layerMap[activeKey]?.let { cur ->
-                    val lm = cur.gridManager
-                    val firstPos = lm.findFirstVisibleItemPosition()
-                    val firstView = if (firstPos != RecyclerView.NO_POSITION) lm.findViewByPosition(firstPos) else null
-                    if (firstPos != RecyclerView.NO_POSITION && firstView != null) {
-                        cur.savedPos = firstPos
-                        cur.savedOffset = lm.getDecoratedTop(firstView) - cur.recycler.paddingTop
-                    }
+                    cur.recycler.stopScroll()
+                    cur.savedLayoutState = cur.gridManager.onSaveInstanceState()
                 }
             }
             if (dropKey != null && dropKey != targetKey) {
                 layerMap.remove(dropKey)?.let { old ->
-                    swipeHost.removeView(old.recycler)
+                    swipeHost.removeView(old.container)
                 }
             }
             getOrCreateLayer(targetKey)
             for ((k, lv) in layerMap) {
-                lv.recycler.visibility = if (k == targetKey) View.VISIBLE else View.INVISIBLE
+                lv.container.visibility = if (k == targetKey) View.VISIBLE else View.INVISIBLE
             }
             activeKey = targetKey
             // Keep cache lean (retain current root + active hierarchy)
@@ -373,7 +389,7 @@ class MainActivity : AppCompatActivity() {
                 while (iter.hasNext() && layerMap.size > 10) {
                     val e = iter.next()
                     if (e.key != activeKey && !e.key.startsWith(rootPrefix)) {
-                        swipeHost.removeView(e.value.recycler)
+                        swipeHost.removeView(e.value.container)
                         iter.remove()
                     }
                 }
@@ -382,19 +398,19 @@ class MainActivity : AppCompatActivity() {
 
         fun clearAllLayers() {
             for (lv in layerMap.values) {
-                swipeHost.removeView(lv.recycler)
+                swipeHost.removeView(lv.container)
             }
             layerMap.clear()
         }
 
+        val subBackBar: LinearLayout get() = getOrCreateLayer(activeKey).subBackBar
+        val subBackBtn: ImageView get() = getOrCreateLayer(activeKey).subBackBtn
+        val subBackTitle: TextView get() = getOrCreateLayer(activeKey).subBackTitle
         val adapter: LibraryAdapter get() = getOrCreateLayer(activeKey).adapter
         val gridManager: GridLayoutManager get() = getOrCreateLayer(activeKey).gridManager
         val recycler: RecyclerView get() = getOrCreateLayer(activeKey).recycler
 
         init {
-            subBackBar.addView(subBackBtn)
-            subBackBar.addView(subBackTitle)
-            root.addView(subBackBar)
             root.addView(swipeHost)
             switchToLayer(currentScrollKeyForTab(tabIndex))
         }
@@ -637,6 +653,7 @@ class MainActivity : AppCompatActivity() {
                     isSearchVisible && searchQuery.isNotEmpty() -> searchInput.setText("")
                     isSearchVisible -> {
                         isSearchVisible = false
+                        hideSoftKeyboard(searchInput)
                         searchBarContainer.visibility = View.GONE
                         searchRecycler.visibility = View.GONE
                         viewPager.visibility = View.VISIBLE
@@ -805,11 +822,12 @@ class MainActivity : AppCompatActivity() {
             isSearchVisible = !isSearchVisible
             searchBarContainer.visibility = if (isSearchVisible) View.VISIBLE else View.GONE
             if (!isSearchVisible) {
+                hideSoftKeyboard(searchInput)
                 searchInput.setText("")
                 searchRecycler.visibility = View.GONE
                 viewPager.visibility = View.VISIBLE
             } else {
-                searchInput.requestFocus()
+                showSoftKeyboard(searchInput)
             }
         }
         val sortIcon = topIconBtn(R.drawable.ic_sort) { showSortDialog() }
@@ -832,8 +850,18 @@ class MainActivity : AppCompatActivity() {
             hint = getString(R.string.search_hint)
             setPadding(dp(16), dp(10), dp(16), dp(10))
             setSingleLine(true)
+            inputType = InputType.TYPE_CLASS_TEXT
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
             setTextSize(TypedValue.COMPLEX_UNIT_SP, scaledSp(14f))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setOnEditorActionListener { v, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEARCH || actionId == EditorInfo.IME_ACTION_DONE) {
+                    hideSoftKeyboard(v)
+                    true
+                } else {
+                    false
+                }
+            }
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
@@ -907,6 +935,7 @@ class MainActivity : AppCompatActivity() {
                 if (isSelectionMode) {
                     toggleTrackSelection(track.id)
                 } else if (searchRenderedQueue.isNotEmpty() && queueIdx in searchRenderedQueue.indices) {
+                    hideSoftKeyboard(searchInput)
                     musicService?.playQueue(searchRenderedQueue, queueIdx)
                     syncCurrentTrackUi(track)
                     updateSearchOverlay()
@@ -1266,30 +1295,67 @@ class MainActivity : AppCompatActivity() {
         exitSelectionMode()
     }
 
+    private fun showSoftKeyboard(target: EditText) {
+        target.isFocusable = true
+        target.isFocusableInTouchMode = true
+        target.requestFocus()
+        target.postDelayed({
+            if (isSearchVisible) {
+                target.requestFocus()
+                target.setSelection(target.text?.length ?: 0)
+                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT)
+            }
+        }, 60L)
+    }
+
+    private fun hideSoftKeyboard(target: View) {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(target.windowToken, 0)
+        target.clearFocus()
+    }
+
     private fun setupDraggableIndexBar() {
         var lastLetter = ""
+        var scrollSeq = 0
         indexSidebar.setOnTouchListener { v, event ->
-            val h = v.height
-            if (h <= 0) return@setOnTouchListener false
+            val contentH = v.height - v.paddingTop - v.paddingBottom
+            if (contentH <= 0) return@setOnTouchListener false
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
                     v.parent?.requestDisallowInterceptTouchEvent(true)
-                    val ratio = (event.y / h.toFloat()).coerceIn(0f, 0.9999f)
-                    val idx = (ratio * PinyinIndexer.LETTERS.size).toInt().coerceIn(0, PinyinIndexer.LETTERS.lastIndex)
+                    val relY = (event.y - v.paddingTop).coerceIn(0f, contentH - 0.01f)
+                    val idx = ((relY / contentH.toFloat()) * PinyinIndexer.LETTERS.size)
+                        .toInt()
+                        .coerceIn(0, PinyinIndexer.LETTERS.lastIndex)
                     val letter = PinyinIndexer.LETTERS[idx]
                     indexBubble.text = letter
                     indexBubble.background = roundedBg(theme().accent, 32)
                     indexBubble.visibility = View.VISIBLE
-                    if (letter != lastLetter) {
+                    if (event.actionMasked == MotionEvent.ACTION_DOWN || letter != lastLetter) {
                         lastLetter = letter
+                        val seq = ++scrollSeq
                         if (searchQuery.isNotEmpty()) {
                             val target = searchAdapter.findPositionForLetter(letter)
-                            if (target >= 0) (searchRecycler.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(target, 0)
+                            if (target >= 0) {
+                                searchRecycler.stopScroll()
+                                (searchRecycler.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(target, 0)
+                            }
                         } else {
                             val page = pageHolders[currentTabIndex]
                             if (page != null) {
                                 val target = page.adapter.findPositionForLetter(letter)
-                                if (target >= 0) page.gridManager.scrollToPositionWithOffset(target, 0)
+                                if (target >= 0) {
+                                    val rv = page.recycler
+                                    val gm = page.gridManager
+                                    rv.stopScroll()
+                                    gm.scrollToPositionWithOffset(target, 0)
+                                    rv.post {
+                                        if (scrollSeq == seq) {
+                                            gm.scrollToPositionWithOffset(target, 0)
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -3596,13 +3662,13 @@ class MainActivity : AppCompatActivity() {
     private fun sortTracks(list: List<Track>): List<Track> {
         return when (currentSort) {
             SortMode.AZ, SortMode.TITLE -> list.sortedWith(
-                compareBy<Track> { PinyinIndexer.initialLetter(it.title) }
+                compareBy<Track> { PinyinIndexer.letterOrder(PinyinIndexer.initialLetter(it.title)) }
                     .thenBy { it.title.lowercase(Locale.ROOT) }
             )
             SortMode.PLAY_COUNT -> list.sortedByDescending { store.getPlayCount(it.id) }
             SortMode.DURATION -> list.sortedByDescending { it.durationMs }
             SortMode.ARTIST -> list.sortedWith(
-                compareBy<Track> { PinyinIndexer.initialLetter(it.artist) }
+                compareBy<Track> { PinyinIndexer.letterOrder(PinyinIndexer.initialLetter(it.artist)) }
                     .thenBy { it.artist.lowercase(Locale.ROOT) }
             )
         }
@@ -3669,23 +3735,24 @@ class MainActivity : AppCompatActivity() {
     ) {
         val page = pageHolders[tabIndex] ?: return
         val t = theme()
-        page.subBackBtn.setColorFilter(t.textPrimary)
-        page.subBackTitle.setTextColor(t.textPrimary)
 
         val targetKey = currentScrollKeyForTab(tabIndex)
         page.switchToLayer(targetKey, dropKey = dropLayerKey)
+        page.subBackBtn.setColorFilter(t.textPrimary)
+        page.subBackTitle.setTextColor(t.textPrimary)
         val layer = page.activeLayer()
         val isPoppingBack = dropLayerKey != null
 
-        val skipRedundantCardResubmit = isPoppingBack &&
+        val canKeepFrozenParent = isPoppingBack &&
             !isSelectionMode &&
+            !layer.renderedSelectionMode &&
             layer.hasRendered &&
-            (tabIndex == TAB_ARTISTS || tabIndex == TAB_ALBUMS) &&
-            !hasSubStateInTab(tabIndex)
+            layer.renderedThemeId == t.id &&
+            layer.renderedScaleMode == store.sizeScaleMode &&
+            layer.renderedTrackCount == allTracks.size &&
+            (tabIndex == TAB_ARTISTS || tabIndex == TAB_ALBUMS || tabIndex == TAB_FOLDERS)
 
-        if (skipRedundantCardResubmit) {
-            page.subBackBar.visibility = View.GONE
-        } else {
+        if (!canKeepFrozenParent) {
             when (tabIndex) {
                 TAB_SONGS -> renderSongsTab(page, t)
                 TAB_PLAYLISTS -> renderPlaylistsTab(page, t)
@@ -3694,22 +3761,21 @@ class MainActivity : AppCompatActivity() {
                 TAB_ALBUMS -> renderAlbumsTab(page, t)
             }
             layer.hasRendered = true
+            layer.renderedThemeId = t.id
+            layer.renderedScaleMode = store.sizeScaleMode
+            layer.renderedTrackCount = allTracks.size
+            layer.renderedSelectionMode = isSelectionMode
         }
 
         if (resetScrollToTop) {
-            layer.savedPos = RecyclerView.NO_POSITION
-            layer.savedOffset = 0
+            layer.savedLayoutState = null
             page.recycler.stopScroll()
             page.gridManager.scrollToPositionWithOffset(0, 0)
-        } else if (isPoppingBack && layer.savedPos != RecyclerView.NO_POSITION) {
-            val restorePos = layer.savedPos
-            val restoreOff = layer.savedOffset
-            page.recycler.stopScroll()
-            page.gridManager.scrollToPositionWithOffset(restorePos, restoreOff)
-            page.recycler.post {
-                if (page.activeLayer() === layer) {
-                    layer.gridManager.scrollToPositionWithOffset(restorePos, restoreOff)
-                }
+        } else if (isPoppingBack && !canKeepFrozenParent) {
+            val state = layer.savedLayoutState
+            if (state != null) {
+                page.recycler.stopScroll()
+                page.gridManager.onRestoreInstanceState(state)
             }
         }
     }
@@ -3723,7 +3789,7 @@ class MainActivity : AppCompatActivity() {
             isCurrent = currentTrack?.id == tr.id,
             isSelectionMode = isSelectionMode,
             isSelected = tr.id in selectedTrackIds,
-            indexLetter = PinyinIndexer.initialLetter(tr.title)
+            indexLetter = PinyinIndexer.initialLetter(if (currentSort == SortMode.ARTIST) tr.artist else tr.title)
         )
     }
 
@@ -3873,7 +3939,7 @@ class MainActivity : AppCompatActivity() {
                 items.add(LibraryItem.EmptyHint(getString(if (isScanning) R.string.scanning_folder else R.string.empty_library)))
             } else {
                 val grouped = allTracks.groupBy { it.folderPath.ifBlank { it.folderName } }.entries.sortedWith(
-                    compareBy<Map.Entry<String, List<Track>>> { PinyinIndexer.initialLetter(it.key.substringAfterLast('/')) }
+                    compareBy<Map.Entry<String, List<Track>>> { PinyinIndexer.letterOrder(PinyinIndexer.initialLetter(it.key.substringAfterLast('/'))) }
                         .thenBy { it.key.substringAfterLast('/').lowercase(Locale.ROOT) }
                 )
                 grouped.forEach { (fullPath, list) ->
@@ -3942,7 +4008,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val sortedChildFolders = childFoldersMap.entries.sortedWith(
-            compareBy<Map.Entry<String, MutableList<Track>>> { PinyinIndexer.initialLetter(it.key.substringAfterLast('/')) }
+            compareBy<Map.Entry<String, MutableList<Track>>> { PinyinIndexer.letterOrder(PinyinIndexer.initialLetter(it.key.substringAfterLast('/'))) }
                 .thenBy { it.key.substringAfterLast('/').lowercase(Locale.ROOT) }
         )
 
@@ -4002,7 +4068,7 @@ class MainActivity : AppCompatActivity() {
 
         page.subBackBar.visibility = View.GONE
         val grouped = allTracks.groupBy { it.artist }.entries.sortedWith(
-            compareBy<Map.Entry<String, List<Track>>> { PinyinIndexer.initialLetter(it.key) }
+            compareBy<Map.Entry<String, List<Track>>> { PinyinIndexer.letterOrder(PinyinIndexer.initialLetter(it.key)) }
                 .thenBy { it.key.lowercase(Locale.ROOT) }
                 .thenByDescending { it.value.size }
         )
@@ -4047,7 +4113,7 @@ class MainActivity : AppCompatActivity() {
 
         page.subBackBar.visibility = View.GONE
         val grouped = allTracks.groupBy { it.album }.entries.sortedWith(
-            compareBy<Map.Entry<String, List<Track>>> { PinyinIndexer.initialLetter(it.key) }
+            compareBy<Map.Entry<String, List<Track>>> { PinyinIndexer.letterOrder(PinyinIndexer.initialLetter(it.key)) }
                 .thenBy { it.key.lowercase(Locale.ROOT) }
                 .thenByDescending { it.value.size }
         )

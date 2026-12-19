@@ -7,9 +7,14 @@ import java.util.concurrent.ConcurrentHashMap
 
 object PinyinIndexer {
     val LETTERS = listOf(
-        "#", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
-        "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z"
+        "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
+        "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "#"
     )
+
+    fun letterOrder(letter: String): Int {
+        val idx = LETTERS.indexOf(letter)
+        return if (idx >= 0) idx else LETTERS.lastIndex
+    }
 
     private val charCache = ConcurrentHashMap<Char, String>()
     private val transliterator: Transliterator? by lazy {

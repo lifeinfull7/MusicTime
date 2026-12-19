@@ -182,24 +182,19 @@ class LibraryAdapter(
     }
 
     fun findPositionForLetter(letter: String): Int {
+        val targetOrder = PinyinIndexer.letterOrder(letter)
+        var firstGte = -1
+        var lastValidIdx = -1
         for (i in items.indices) {
             val item = items[i]
             if (item is LibraryItem.Header || item is LibraryItem.EmptyHint) continue
+            lastValidIdx = i
             if (item.indexLetter == letter) return i
-        }
-        val targetIdx = PinyinIndexer.LETTERS.indexOf(letter)
-        if (targetIdx >= 0) {
-            var lastValidIdx = -1
-            for (i in items.indices) {
-                val item = items[i]
-                if (item is LibraryItem.Header || item is LibraryItem.EmptyHint) continue
-                lastValidIdx = i
-                val curIdx = PinyinIndexer.LETTERS.indexOf(item.indexLetter)
-                if (curIdx >= targetIdx) return i
+            if (firstGte < 0 && PinyinIndexer.letterOrder(item.indexLetter) >= targetOrder) {
+                firstGte = i
             }
-            if (lastValidIdx >= 0) return lastValidIdx
         }
-        return -1
+        return if (firstGte >= 0) firstGte else lastValidIdx
     }
 
     override fun getItemCount(): Int = items.size

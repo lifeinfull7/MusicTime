@@ -16,15 +16,21 @@ class DirectionalSwipeHost(context: Context) : FrameLayout(context) {
     private var startY = 0f
     private var lockedAxis = 0 // 0 = undecided, 1 = horizontal, 2 = vertical
 
+    private fun canViewScrollVerticallyRecursive(view: View, dir: Int): Boolean {
+        if (view.visibility != View.VISIBLE) return false
+        if (view.canScrollVertically(dir) || view.canScrollVertically(-dir)) return true
+        if (view is android.view.ViewGroup) {
+            for (i in 0 until view.childCount) {
+                if (canViewScrollVerticallyRecursive(view.getChildAt(i), dir)) return true
+            }
+        }
+        return false
+    }
+
     private fun canVisibleChildScrollVertically(rawDy: Float): Boolean {
         val dir = if (rawDy > 0f) -1 else 1
         for (i in 0 until childCount) {
-            val child = getChildAt(i)
-            if (child.visibility == View.VISIBLE) {
-                if (child.canScrollVertically(dir) || child.canScrollVertically(-dir)) {
-                    return true
-                }
-            }
+            if (canViewScrollVerticallyRecursive(getChildAt(i), dir)) return true
         }
         return false
     }
