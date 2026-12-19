@@ -22,7 +22,18 @@ object PinyinIndexer {
     fun initialLetter(raw: String): String {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return "#"
-        val first = trimmed.first()
+        val cleaned = trimmed.trimStart('[', '【', '(', '（', '《', '「', '"', ' ')
+        val first = cleaned.firstOrNull() ?: return "#"
+        when (first) {
+            '马', '麦' -> return "M"
+            '重', '长' -> return "C"
+            '乐' -> return "L"
+            '曾' -> return "Z"
+            '仇' -> return "Q"
+            '单' -> return "S"
+            '解' -> return "X"
+            '查' -> return "Z"
+        }
         if (first in 'A'..'Z') return first.toString()
         if (first in 'a'..'z') return first.uppercaseChar().toString()
         charCache[first]?.let { return it }

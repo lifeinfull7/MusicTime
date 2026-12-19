@@ -3602,12 +3602,13 @@ class MainActivity : AppCompatActivity() {
         viewPager.visibility = View.GONE
         searchRecycler.visibility = View.VISIBLE
 
-        val q = searchQuery
-        val hits = allTracks.filter {
-            it.title.contains(q, ignoreCase = true) ||
-                it.artist.contains(q, ignoreCase = true) ||
-                it.album.contains(q, ignoreCase = true)
-        }.sortedWith(
+        val q = searchQuery.trim()
+        val hits = allTracks.asSequence()
+            .distinctBy { it.id }
+            .distinctBy { "${it.title.trim().lowercase(Locale.ROOT)}|${it.artist.trim().lowercase(Locale.ROOT)}|${it.durationMs / 1000L}" }
+            .filter { tr -> q.isNotEmpty() && (tr.title.contains(q, ignoreCase = true) || tr.artist.contains(q, ignoreCase = true) || tr.album.contains(q, ignoreCase = true)) }
+            .toList()
+            .sortedWith(
             compareByDescending<Track> { it.title.startsWith(q, ignoreCase = true) }
                 .thenByDescending { it.title.contains(q, ignoreCase = true) }
                 .thenBy { it.title.lowercase(Locale.ROOT) }
@@ -3633,6 +3634,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         searchAdapter.submit(items, t, store.sizeScaleMode)
+        searchRecycler.scrollToPosition(0)
     }
 
     private fun renderAllTabs(preserveScroll: Boolean = false) {
@@ -3652,6 +3654,10 @@ class MainActivity : AppCompatActivity() {
 
         val targetKey = currentScrollKeyForTab(tabIndex)
         page.switchToLayer(targetKey, dropKey = dropLayerKey)
+        if (dropLayerKey != null && !resetScrollToTop && !preserveCurrentScroll && page.adapter.itemCount > 0) {
+            page.subBackBar.visibility = if (targetKey.startsWith("ROOT")) View.GONE else View.VISIBLE
+            return
+        }
 
         when (tabIndex) {
             TAB_SONGS -> renderSongsTab(page, t)
