@@ -6,15 +6,20 @@ import java.io.File
 import java.io.InputStream
 import java.nio.charset.Charset
 import java.util.Locale
+import kotlin.math.abs
 
-data class LyricLine(val timeMs: Long, val text: String)
+data class LyricLine(
+    val timeMs: Long,
+    val text: String,
+    val subText: String = ""
+)
 
 object LyricEngine {
     private val TIME_REGEX = Regex("""\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?]""")
     private val META_TAG_REGEX = Regex("""^\[(?:ti|ar|al|by|offset|re|ve):.*]$""", RegexOption.IGNORE_CASE)
 
     fun parseLrc(raw: String): List<LyricLine> {
-        val result = mutableListOf<LyricLine>()
+        val flat = mutableListOf<Pair<Long, String>>()
         val lines = raw.split('\n', '\r')
         for (line in lines) {
             val matches = TIME_REGEX.findAll(line).toList()
@@ -31,10 +36,52 @@ object LyricEngine {
                     3 -> msStr.toLongOrNull() ?: 0L
                     else -> 0L
                 }
-                result.add(LyricLine(min * 60_000L + sec * 1_000L + ms, text))
+                flat.add((min * 60_000L + sec * 1_000L + ms) to text)
             }
         }
-        return result.sortedBy { it.timeMs }
+        val sorted = flat.sortedBy { it.first }
+        // Merge bilingual lines sharing the same timestamp (within 40ms)
+        val merged = mutableListOf<LyricLine>()
+        for ((timeMs, txt) in sorted) {
+            val last = merged.lastOrNull()
+            if (last != null && abs(last.timeMs - timeMs) <= 40L && last.subText.isEmpty() && last.text != txt) {
+                merged[merged.lastIndex] = last.copy(subText = txt)
+            } else {
+                val (p, s) = splitInlineBilingual(txt)
+                merged.add(LyricLine(timeMs, p, s))
+            }
+        }
+        return merged
+    }
+
+    private fun splitInlineBilingual(raw: String): Pair<String, String> {
+        // Handle "原词 / 译文"
+        val slashIdx = raw.indexOf(" / ")
+        if (slashIdx > 2 && slashIdx + 3 < raw.length - 1) {
+            return raw.substring(0, slashIdx).trim() to raw.substring(slashIdx + 3).trim()
+        }
+        // Handle "Original (翻译)" or "Original（翻译）" when both parts are substantial
+        val openChars = listOf('(', '（')
+        val closeChars = listOf(')', '）')
+        for (k in openChars.indices) {
+            val o = openChars[k]
+            val c = closeChars[k]
+            if (raw.endsWith(c)) {
+                val idx = raw.lastIndexOf(o)
+                if (idx >= 3 && idx < raw.length - 2) {
+                    val left = raw.substring(0, idx).trim()
+                    val right = raw.substring(idx + 1, raw.length - 1).trim()
+                    if (left.length >= 3 && right.length >= 2) {
+                        val leftHasLatinOrKana = left.any { it in 'a'..'z' || it in 'A'..'Z' || it in '\u3040'..'\u30FF' || it in '\uAC00'..'\uD7A3' }
+                        val rightHasCjk = right.any { it in '\u4E00'..'\u9FFF' }
+                        if (leftHasLatinOrKana && rightHasCjk) {
+                            return left to right
+                        }
+                    }
+                }
+            }
+        }
+        return raw to ""
     }
 
     fun parseDisplayLines(raw: String): List<LyricLine> {
@@ -45,24 +92,53 @@ object LyricEngine {
         for (line in raw.split('\n', '\r')) {
             val t = line.trim()
             if (t.isEmpty() || META_TAG_REGEX.matches(t)) continue
-            plain.add(LyricLine(-1L, t))
+            val (p, s) = splitInlineBilingual(t)
+            plain.add(LyricLine(-1L, p, s))
         }
         return plain
     }
 
-    fun findActiveIndex(lyrics: List<LyricLine>, positionMs: Long): Int {
+    fun findActiveIndex(lyrics: List<LyricLine>, positionMs: Long, offsetMs: Long = 0L): Int {
         if (lyrics.isEmpty()) return -1
         if (lyrics.first().timeMs < 0L) return 0
+        val effectivePos = positionMs + offsetMs
         var active = 0
         for (i in lyrics.indices) {
-            if (lyrics[i].timeMs <= positionMs) active = i else break
+            if (lyrics[i].timeMs <= effectivePos) active = i else break
         }
         return active
     }
 
-    fun findActiveLine(lyrics: List<LyricLine>, positionMs: Long): String {
-        val idx = findActiveIndex(lyrics, positionMs)
-        return if (idx in lyrics.indices) lyrics[idx].text else ""
+    fun formatForExport(raw: String, offsetMs: Long): String {
+        if (offsetMs == 0L) return raw
+        val lines = raw.split('\n')
+        val out = StringBuilder()
+        for (line in lines) {
+            val matches = TIME_REGEX.findAll(line).toList()
+            if (matches.isEmpty()) {
+                out.append(line).append('\n')
+            } else {
+                val text = line.replace(TIME_REGEX, "").trim()
+                for (m in matches) {
+                    val min = m.groupValues[1].toLongOrNull() ?: 0L
+                    val sec = m.groupValues[2].toLongOrNull() ?: 0L
+                    val msStr = m.groupValues[3]
+                    val ms = when (msStr.length) {
+                        1 -> (msStr.toLongOrNull() ?: 0L) * 100L
+                        2 -> (msStr.toLongOrNull() ?: 0L) * 10L
+                        3 -> msStr.toLongOrNull() ?: 0L
+                        else -> 0L
+                    }
+                    val shifted = (min * 60_000L + sec * 1_000L + ms - offsetMs).coerceAtLeast(0L)
+                    val nMin = shifted / 60_000L
+                    val nSec = (shifted % 60_000L) / 1000L
+                    val nCs = (shifted % 1000L) / 10L
+                    out.append(String.format(Locale.ROOT, "[%02d:%02d.%02d]", nMin, nSec, nCs))
+                }
+                out.append(text).append('\n')
+            }
+        }
+        return out.toString()
     }
 
     fun readBytesSmartText(bytes: ByteArray): String {
@@ -93,14 +169,12 @@ object LyricEngine {
         val saved = store.getLyric(track.id)
         if (saved.isNotBlank()) return saved
 
-        // 1. Check sibling .lrc file on filesystem (MediaStore tracks)
-        val sibling = readSiblingLrcFile(track)
+        val sibling = findSiblingLrcFast(track.filePath, track.title)
         if (sibling.isNotBlank()) {
             store.saveLyric(track.id, sibling)
             return sibling
         }
 
-        // 2. Check embedded audio metadata lyrics (ID3v2 USLT, FLAC Vorbis LYRICS, M4A ©lyr)
         val embedded = extractEmbeddedLyrics(context, track.uri)
         if (embedded.isNotBlank()) {
             store.saveLyric(track.id, embedded)
@@ -130,26 +204,19 @@ object LyricEngine {
         }.getOrDefault("")
     }
 
-    private fun readSiblingLrcFile(track: Track): String {
-        return findSiblingLrcFast(track.filePath, track.title)
-    }
-
     private fun extractEmbeddedLyrics(context: Context, uri: Uri): String {
         return runCatching {
             context.contentResolver.openInputStream(uri)?.use { stream ->
                 val head = readUpTo(stream, 512 * 1024)
                 if (head.size < 16) return ""
-                // ID3v2 header (MP3 / WAV / etc.)
                 if (head[0] == 'I'.code.toByte() && head[1] == 'D'.code.toByte() && head[2] == '3'.code.toByte()) {
                     val id3 = parseId3v2Uslt(head)
                     if (id3.isNotBlank()) return id3
                 }
-                // FLAC header
                 if (head[0] == 'f'.code.toByte() && head[1] == 'L'.code.toByte() && head[2] == 'a'.code.toByte() && head[3] == 'C'.code.toByte()) {
                     val flac = parseFlacVorbisLyrics(head)
                     if (flac.isNotBlank()) return flac
                 }
-                // MP4 / M4A ©lyr atom
                 val mp4 = parseMp4Lyrics(head)
                 if (mp4.isNotBlank()) return mp4
                 ""

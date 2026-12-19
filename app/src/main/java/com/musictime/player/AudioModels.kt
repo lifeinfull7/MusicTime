@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.UUID
 
 data class Track(
@@ -120,16 +121,65 @@ object MusicThemes {
 }
 
 class LocalStore(context: Context) {
-    private val prefs = context.getSharedPreferences("musictime_store", Context.MODE_PRIVATE)
-    private val metaPrefs = context.getSharedPreferences("musictime_meta_cache", Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences("musictime_store", Context.MODE_PRIVATE)
+    private val metaPrefs = appContext.getSharedPreferences("musictime_meta_cache", Context.MODE_PRIVATE)
 
     var autoScanEnabled: Boolean
         get() = prefs.getBoolean("auto_scan", true)
         set(v) = prefs.edit().putBoolean("auto_scan", v).apply()
 
+    // 与其他应用同时播放（不抢焦点）开关
+    var allowMixPlayback: Boolean
+        get() = prefs.getBoolean("allow_mix_playback", true)
+        set(v) = prefs.edit().putBoolean("allow_mix_playback", v).apply()
+
     var antiDuckEnabled: Boolean
         get() = prefs.getBoolean("anti_duck", false)
         set(v) = prefs.edit().putBoolean("anti_duck", v).apply()
+
+    // 打开软件自动播放
+    var autoPlayOnLaunch: Boolean
+        get() = prefs.getBoolean("auto_play_on_launch", true)
+        set(v) = prefs.edit().putBoolean("auto_play_on_launch", v).apply()
+
+    // 无缝播放 & 跳过静音（消除歌曲末尾空白等待）
+    var gaplessSkipSilenceEnabled: Boolean
+        get() = prefs.getBoolean("gapless_skip_silence", true)
+        set(v) = prefs.edit().putBoolean("gapless_skip_silence", v).apply()
+
+    // 切歌/暂停恢复平滑淡入淡出
+    var fadeTransitionEnabled: Boolean
+        get() = prefs.getBoolean("fade_transition", true)
+        set(v) = prefs.edit().putBoolean("fade_transition", v).apply()
+
+    // 动态封面主色调背景
+    var dynamicColorEnabled: Boolean
+        get() = prefs.getBoolean("dynamic_color", true)
+        set(v) = prefs.edit().putBoolean("dynamic_color", v).apply()
+
+    // 过滤短音频阈值（秒，0=不过滤）
+    var minDurationSec: Int
+        get() = prefs.getInt("min_duration_sec", 0)
+        set(v) = prefs.edit().putInt("min_duration_sec", v).apply()
+
+    // 倍速与变调
+    var playbackSpeed: Float
+        get() = prefs.getFloat("playback_speed", 1.0f)
+        set(v) = prefs.edit().putFloat("playback_speed", v.coerceIn(0.5f, 2.0f)).apply()
+
+    var playbackPitch: Float
+        get() = prefs.getFloat("playback_pitch", 1.0f)
+        set(v) = prefs.edit().putFloat("playback_pitch", v.coerceIn(0.5f, 2.0f)).apply()
+
+    // 上次播放记忆（用于打开自动播放恢复）
+    var lastTrackId: String
+        get() = prefs.getString("last_track_id", "") ?: ""
+        set(v) = prefs.edit().putString("last_track_id", v).apply()
+
+    var lastTrackPosMs: Long
+        get() = prefs.getLong("last_track_pos_ms", 0L)
+        set(v) = prefs.edit().putLong("last_track_pos_ms", v.coerceAtLeast(0L)).apply()
 
     // 0 = 仅显示总路径文件夹(层级浏览), 1 = 显示歌曲名所在路径文件夹(平铺叶目录)
     var folderViewMode: Int
@@ -219,6 +269,20 @@ class LocalStore(context: Context) {
         return added
     }
 
+    fun addTracksToPlaylistTag(tag: PlaylistTag, trackIds: Collection<String>) {
+        val current = getPlaylistIds(tag).toMutableList()
+        for (id in trackIds) {
+            if (!current.contains(id)) current.add(id)
+        }
+        saveStringList("pl_${tag.key}", current)
+    }
+
+    fun removeTracksFromPlaylistTag(tag: PlaylistTag, trackIds: Collection<String>) {
+        val removeSet = trackIds.toSet()
+        val current = getPlaylistIds(tag).filterNot { it in removeSet }
+        saveStringList("pl_${tag.key}", current)
+    }
+
     // --- Custom Playlists ---
     fun getCustomPlaylists(): List<CustomPlaylist> {
         val raw = prefs.getString("custom_playlists", null) ?: return emptyList()
@@ -289,6 +353,21 @@ class LocalStore(context: Context) {
         return added
     }
 
+    fun addTracksToCustomPlaylist(playlistId: String, trackIds: Collection<String>) {
+        val current = getCustomPlaylistTrackIds(playlistId).toMutableList()
+        for (id in trackIds) {
+            if (!current.contains(id)) current.add(id)
+        }
+        saveStringList("cpl_tracks_$playlistId", current)
+    }
+
+    fun removeTracksFromCustomPlaylist(playlistId: String, trackIds: Collection<String>) {
+        val removeSet = trackIds.toSet()
+        val current = getCustomPlaylistTrackIds(playlistId).filterNot { it in removeSet }
+        saveStringList("cpl_tracks_$playlistId", current)
+    }
+
+    // --- Imported Folders ---
     fun addFolderUri(uri: String) {
         val list = getImportedFolders().toMutableSet()
         list.add(uri)
@@ -300,11 +379,78 @@ class LocalStore(context: Context) {
         saveStringList("imported_folders", list)
     }
 
-    fun clearImportedFolders() {
-        saveStringList("imported_folders", emptyList())
+    fun getImportedFolders(): List<String> = loadStringList("imported_folders")
+
+    // --- Hidden Blacklist Folders ---
+    fun getHiddenFolders(): Set<String> = loadStringList("hidden_folders").toSet()
+
+    fun hideFolder(folderPath: String) {
+        val clean = folderPath.trim('/')
+        if (clean.isEmpty()) return
+        val list = getHiddenFolders().toMutableSet()
+        list.add(clean)
+        saveStringList("hidden_folders", list.toList())
     }
 
-    fun getImportedFolders(): List<String> = loadStringList("imported_folders")
+    fun unhideFolder(folderPath: String) {
+        val clean = folderPath.trim('/')
+        val list = getHiddenFolders().filterNot { it == clean }
+        saveStringList("hidden_folders", list)
+    }
+
+    fun isFolderHidden(folderPath: String): Boolean {
+        val fp = folderPath.trim('/')
+        if (fp.isEmpty()) return false
+        for (h in getHiddenFolders()) {
+            if (fp.equals(h, true) || fp.startsWith("$h/", true)) return true
+        }
+        return false
+    }
+
+    // --- Persistent Track Library Cache (prevents empty library on restart / language change!) ---
+    private val cacheFile: File get() = File(appContext.filesDir, "library_cache_v24.json")
+
+    fun saveCachedTracks(tracks: List<Track>) {
+        runCatching {
+            val arr = JSONArray()
+            for (tr in tracks) {
+                arr.put(JSONObject().apply {
+                    put("id", tr.id)
+                    put("t", tr.title)
+                    put("a", tr.artist)
+                    put("al", tr.album)
+                    put("fn", tr.folderName)
+                    put("u", tr.uriString)
+                    put("d", tr.durationMs)
+                    put("p", tr.filePath)
+                    put("fp", tr.folderPath)
+                })
+            }
+            cacheFile.writeText(arr.toString(), Charsets.UTF_8)
+        }
+    }
+
+    fun loadCachedTracks(): List<Track> {
+        return runCatching {
+            if (!cacheFile.exists()) return emptyList()
+            val arr = JSONArray(cacheFile.readText(Charsets.UTF_8))
+            List(arr.length()) { i ->
+                val o = arr.getJSONObject(i)
+                val fn = o.optString("fn", "")
+                Track(
+                    id = o.getString("id"),
+                    title = o.optString("t", "Unknown"),
+                    artist = o.optString("a", "Unknown"),
+                    album = o.optString("al", "Unknown"),
+                    folderName = fn,
+                    uriString = o.getString("u"),
+                    durationMs = o.optLong("d", 0L),
+                    filePath = o.optString("p", ""),
+                    folderPath = o.optString("fp", fn)
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
 
     fun getCachedMeta(cacheKey: String): CachedTrackMeta? {
         val raw = metaPrefs.getString(cacheKey, null) ?: return null
@@ -329,6 +475,7 @@ class LocalStore(context: Context) {
         metaPrefs.edit().putString(cacheKey, o.toString()).apply()
     }
 
+    // --- Lyrics & Per-Track Time Offset ---
     fun saveLyric(trackId: String, lrcText: String) {
         prefs.edit().putString("lrc_$trackId", lrcText).apply()
     }
@@ -337,10 +484,24 @@ class LocalStore(context: Context) {
 
     fun hasLyric(trackId: String): Boolean = getLyric(trackId).isNotBlank()
 
+    fun getLyricOffsetMs(trackId: String): Long = prefs.getLong("lrc_off_$trackId", 0L)
+
+    fun setLyricOffsetMs(trackId: String, offsetMs: Long) {
+        prefs.edit().putLong("lrc_off_$trackId", offsetMs.coerceIn(-30_000L, 30_000L)).apply()
+    }
+
     fun exportAllToJson(): String {
         val root = JSONObject()
         root.put("auto_scan", autoScanEnabled)
+        root.put("allow_mix_playback", allowMixPlayback)
         root.put("anti_duck", antiDuckEnabled)
+        root.put("auto_play_on_launch", autoPlayOnLaunch)
+        root.put("gapless_skip_silence", gaplessSkipSilenceEnabled)
+        root.put("fade_transition", fadeTransitionEnabled)
+        root.put("dynamic_color", dynamicColorEnabled)
+        root.put("min_duration_sec", minDurationSec)
+        root.put("playback_speed", playbackSpeed.toDouble())
+        root.put("playback_pitch", playbackPitch.toDouble())
         root.put("folder_view_mode", folderViewMode)
         root.put("theme_index", themeIndex)
         root.put("size_scale", sizeScaleMode)
@@ -368,15 +529,19 @@ class LocalStore(context: Context) {
         }
         root.put("custom_playlists", customArr)
         root.put("custom_playlist_tracks", customTracksObj)
+        root.put("hidden_folders", JSONArray(getHiddenFolders().toList()))
 
         val countsObj = JSONObject()
         val lyricsObj = JSONObject()
+        val offsetsObj = JSONObject()
         prefs.all.forEach { (k, v) ->
             if (k.startsWith("pc_") && v is Int) countsObj.put(k, v)
-            if (k.startsWith("lrc_") && v is String) lyricsObj.put(k, v)
+            if (k.startsWith("lrc_") && !k.startsWith("lrc_off_") && v is String) lyricsObj.put(k, v)
+            if (k.startsWith("lrc_off_") && v is Long) offsetsObj.put(k, v)
         }
         root.put("play_counts", countsObj)
         root.put("lyrics", lyricsObj)
+        root.put("lyric_offsets", offsetsObj)
         root.put("recent_ids", JSONArray(getRecentIds()))
         return root.toString(2)
     }
@@ -385,7 +550,15 @@ class LocalStore(context: Context) {
         val root = JSONObject(jsonStr)
         val ed = prefs.edit()
         if (root.has("auto_scan")) ed.putBoolean("auto_scan", root.getBoolean("auto_scan"))
+        if (root.has("allow_mix_playback")) ed.putBoolean("allow_mix_playback", root.getBoolean("allow_mix_playback"))
         if (root.has("anti_duck")) ed.putBoolean("anti_duck", root.getBoolean("anti_duck"))
+        if (root.has("auto_play_on_launch")) ed.putBoolean("auto_play_on_launch", root.getBoolean("auto_play_on_launch"))
+        if (root.has("gapless_skip_silence")) ed.putBoolean("gapless_skip_silence", root.getBoolean("gapless_skip_silence"))
+        if (root.has("fade_transition")) ed.putBoolean("fade_transition", root.getBoolean("fade_transition"))
+        if (root.has("dynamic_color")) ed.putBoolean("dynamic_color", root.getBoolean("dynamic_color"))
+        if (root.has("min_duration_sec")) ed.putInt("min_duration_sec", root.getInt("min_duration_sec"))
+        if (root.has("playback_speed")) ed.putFloat("playback_speed", root.getDouble("playback_speed").toFloat())
+        if (root.has("playback_pitch")) ed.putFloat("playback_pitch", root.getDouble("playback_pitch").toFloat())
         if (root.has("folder_view_mode")) ed.putInt("folder_view_mode", root.getInt("folder_view_mode"))
         if (root.has("theme_index")) ed.putInt("theme_index", root.getInt("theme_index"))
         if (root.has("size_scale")) ed.putInt("size_scale", root.getInt("size_scale"))
@@ -413,11 +586,17 @@ class LocalStore(context: Context) {
                 }
             }
         }
+        root.optJSONArray("hidden_folders")?.let { arr ->
+            ed.putString("hidden_folders", arr.toString())
+        }
         root.optJSONObject("play_counts")?.let { cObj ->
             cObj.keys().forEach { k -> ed.putInt(k, cObj.getInt(k)) }
         }
         root.optJSONObject("lyrics")?.let { lObj ->
             lObj.keys().forEach { k -> ed.putString(k, lObj.getString(k)) }
+        }
+        root.optJSONObject("lyric_offsets")?.let { oObj ->
+            oObj.keys().forEach { k -> ed.putLong(k, oObj.getLong(k)) }
         }
         root.optJSONArray("recent_ids")?.let { arr ->
             ed.putString("recent_ids", arr.toString())

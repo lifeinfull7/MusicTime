@@ -29,6 +29,7 @@ import androidx.media.app.NotificationCompat as MediaNotificationCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
@@ -66,27 +67,52 @@ class MusicPlaybackService : Service() {
     var equalizer: Equalizer? = null
     var bassBoost: BassBoost? = null
 
-    var queue: List<Track> = emptyList()
-        private set
+    private val mutableQueue = mutableListOf<Track>()
+    val queue: List<Track> get() = mutableQueue.toList()
     var currentTrack: Track? = null
         private set
     private var currentArt: Bitmap? = null
 
     var currentVolumePercent: Int = 100
         private set
+    var allowMixPlayback: Boolean = true
+        private set
     var useAntiDuckChannel: Boolean = false
         private set
+
+    // A-B Loop state
+    var abStartMs: Long = -1L
+        private set
+    var abEndMs: Long = -1L
+        private set
+    val isAbActive: Boolean get() = abStartMs >= 0L && abEndMs > abStartMs + 300L
 
     var onTrackChangedListener: ((Track) -> Unit)? = null
     var onPlaylistChangedListener: ((PlaylistTag, String, Boolean) -> Unit)? = null
     var onPlayStateChangedListener: ((Boolean) -> Unit)? = null
+    var onQueueChangedListener: (() -> Unit)? = null
+
+    private var fadeRunnable: Runnable? = null
 
     private val progressPushRunnable = object : Runnable {
         override fun run() {
             if (::player.isInitialized && player.isPlaying) {
+                val pos = player.currentPosition.coerceAtLeast(0L)
+                store.lastTrackPosMs = pos
                 updatePlaybackState()
                 mainHandler.postDelayed(this, 1000L)
             }
+        }
+    }
+
+    private val abCheckRunnable = object : Runnable {
+        override fun run() {
+            if (::player.isInitialized && player.isPlaying && isAbActive) {
+                if (player.currentPosition >= abEndMs) {
+                    player.seekTo(abStartMs)
+                }
+            }
+            mainHandler.postDelayed(this, 150L)
         }
     }
 
@@ -94,6 +120,7 @@ class MusicPlaybackService : Service() {
         super.onCreate()
         store = LocalStore(this)
         currentVolumePercent = store.volumePercent
+        allowMixPlayback = store.allowMixPlayback
         useAntiDuckChannel = store.antiDuckEnabled
         createNotificationChannel()
 
@@ -103,21 +130,19 @@ class MusicPlaybackService : Service() {
         mediaSession = MediaSessionCompat(this, "MusicTimeSession").apply {
             setCallback(object : MediaSessionCompat.Callback() {
                 override fun onPlay() {
-                    if (currentTrack != null) {
-                        player.play()
-                    }
+                    if (currentTrack != null) playWithOptionalFade()
                 }
 
                 override fun onPause() {
-                    player.pause()
+                    pauseWithOptionalFade()
                 }
 
                 override fun onSkipToNext() {
-                    if (queue.isNotEmpty()) player.seekToNextMediaItem()
+                    if (mutableQueue.isNotEmpty()) player.seekToNextMediaItem()
                 }
 
                 override fun onSkipToPrevious() {
-                    if (queue.isNotEmpty()) player.seekToPreviousMediaItem()
+                    if (mutableQueue.isNotEmpty()) player.seekToPreviousMediaItem()
                 }
 
                 override fun onSeekTo(pos: Long) {
@@ -140,8 +165,9 @@ class MusicPlaybackService : Service() {
         }
 
         player = ExoPlayer.Builder(this).build().apply {
-            // 核心：handleAudioFocus = false，完全不抢音频焦点、不暂停、不中断
-            setAudioAttributes(buildAudioAttributes(useAntiDuckChannel), false)
+            setAudioAttributes(buildAudioAttributes(useAntiDuckChannel), !allowMixPlayback)
+            skipSilenceEnabled = store.gaplessSkipSilenceEnabled
+            playbackParameters = PlaybackParameters(store.playbackSpeed, store.playbackPitch)
             addListener(object : Player.Listener {
                 override fun onAudioSessionIdChanged(audioSessionId: Int) {
                     attachAudioEffects(audioSessionId)
@@ -149,8 +175,9 @@ class MusicPlaybackService : Service() {
 
                 override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                     val idx = player.currentMediaItemIndex
-                    if (idx in queue.indices) {
-                        handleNewTrack(queue[idx])
+                    if (idx in mutableQueue.indices) {
+                        clearAbLoop()
+                        handleNewTrack(mutableQueue[idx])
                     }
                 }
 
@@ -159,12 +186,14 @@ class MusicPlaybackService : Service() {
                         updateMediaMetadata()
                         updatePlaybackState()
                         refreshNotification()
+                        updateWidget()
                     }
                 }
 
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
                     updatePlaybackState()
                     refreshNotification()
+                    updateWidget()
                     onPlayStateChangedListener?.invoke(isPlaying)
                     mainHandler.removeCallbacks(progressPushRunnable)
                     if (isPlaying) {
@@ -179,6 +208,8 @@ class MusicPlaybackService : Service() {
         attachAudioEffects(player.audioSessionId)
         updateMediaMetadata()
         updatePlaybackState()
+        updateWidget()
+        mainHandler.post(abCheckRunnable)
 
         val notif = buildMediaNotification()
         val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -197,9 +228,46 @@ class MusicPlaybackService : Service() {
             .build()
     }
 
+    fun setMixPlaybackEnabled(enabled: Boolean) {
+        allowMixPlayback = enabled
+        store.allowMixPlayback = enabled
+        // allowMixPlayback = true -> handleAudioFocus = false (不抢焦点，可与其它应用同时播放)
+        player.setAudioAttributes(buildAudioAttributes(useAntiDuckChannel), !enabled)
+    }
+
     fun setAntiDuckMode(enabled: Boolean) {
         useAntiDuckChannel = enabled
-        player.setAudioAttributes(buildAudioAttributes(enabled), false)
+        store.antiDuckEnabled = enabled
+        player.setAudioAttributes(buildAudioAttributes(enabled), !allowMixPlayback)
+    }
+
+    fun setGaplessSkipSilence(enabled: Boolean) {
+        store.gaplessSkipSilenceEnabled = enabled
+        player.skipSilenceEnabled = enabled
+    }
+
+    fun setPlaybackSpeedAndPitch(speed: Float, pitch: Float) {
+        val s = speed.coerceIn(0.5f, 2.0f)
+        val p = pitch.coerceIn(0.5f, 2.0f)
+        store.playbackSpeed = s
+        store.playbackPitch = p
+        player.playbackParameters = PlaybackParameters(s, p)
+    }
+
+    fun setAbStart(ms: Long) {
+        abStartMs = ms.coerceAtLeast(0L)
+        abEndMs = -1L
+    }
+
+    fun setAbEnd(ms: Long) {
+        if (abStartMs >= 0L && ms > abStartMs + 300L) {
+            abEndMs = ms
+        }
+    }
+
+    fun clearAbLoop() {
+        abStartMs = -1L
+        abEndMs = -1L
     }
 
     fun applyPlayMode(mode: Int) {
@@ -220,8 +288,11 @@ class MusicPlaybackService : Service() {
         }
     }
 
+    private fun targetBaseVolume(): Float = (currentVolumePercent.coerceAtMost(100)) / 100f
+
     fun setIndependentVolume(percent: Int) {
         currentVolumePercent = percent.coerceIn(0, 200)
+        cancelFade()
         if (currentVolumePercent <= 100) {
             player.volume = currentVolumePercent / 100f
             runCatching { loudnessEnhancer?.setTargetGain(0) }
@@ -230,6 +301,66 @@ class MusicPlaybackService : Service() {
             val extraGainMb = (currentVolumePercent - 100) * 9
             runCatching { loudnessEnhancer?.setTargetGain(extraGainMb) }
         }
+    }
+
+    private fun cancelFade() {
+        fadeRunnable?.let { mainHandler.removeCallbacks(it) }
+        fadeRunnable = null
+    }
+
+    fun playWithOptionalFade() {
+        cancelFade()
+        if (!store.fadeTransitionEnabled) {
+            player.volume = targetBaseVolume()
+            player.play()
+            return
+        }
+        val target = targetBaseVolume()
+        player.volume = 0f
+        player.play()
+        var step = 0
+        val totalSteps = 10
+        val r = object : Runnable {
+            override fun run() {
+                step++
+                val frac = (step.toFloat() / totalSteps).coerceIn(0f, 1f)
+                player.volume = target * frac
+                if (step < totalSteps && player.isPlaying) {
+                    mainHandler.postDelayed(this, 35L)
+                } else {
+                    fadeRunnable = null
+                }
+            }
+        }
+        fadeRunnable = r
+        mainHandler.post(r)
+    }
+
+    fun pauseWithOptionalFade() {
+        cancelFade()
+        if (!store.fadeTransitionEnabled || !player.isPlaying) {
+            player.pause()
+            return
+        }
+        val startVol = player.volume
+        var step = 0
+        val totalSteps = 8
+        val r = object : Runnable {
+            override fun run() {
+                step++
+                val frac = 1f - (step.toFloat() / totalSteps).coerceIn(0f, 1f)
+                player.volume = startVol * frac
+                if (step < totalSteps) {
+                    mainHandler.postDelayed(this, 30L)
+                } else {
+                    player.pause()
+                    player.volume = targetBaseVolume()
+                    fadeRunnable = null
+                }
+            }
+        }
+        fadeRunnable = r
+        mainHandler.post(r)
     }
 
     fun setBassStrength(strength: Int) {
@@ -261,21 +392,81 @@ class MusicPlaybackService : Service() {
         }
     }
 
-    fun playQueue(tracks: List<Track>, startIndex: Int = 0) {
+    fun playQueue(tracks: List<Track>, startIndex: Int = 0, startPositionMs: Long = 0L) {
         if (tracks.isEmpty()) return
         val safeIdx = startIndex.coerceIn(0, tracks.lastIndex)
-        queue = tracks
+        clearAbLoop()
+        mutableQueue.clear()
+        mutableQueue.addAll(tracks)
         val items = tracks.map { MediaItem.fromUri(it.uri) }
-        player.setMediaItems(items, safeIdx, 0L)
+        player.setMediaItems(items, safeIdx, startPositionMs.coerceAtLeast(0L))
         player.prepare()
-        player.play()
         attachAudioEffects(player.audioSessionId)
         setIndependentVolume(currentVolumePercent)
+        playWithOptionalFade()
         handleNewTrack(tracks[safeIdx])
+        onQueueChangedListener?.invoke()
+    }
+
+    fun playNext(track: Track) {
+        if (mutableQueue.isEmpty()) {
+            playQueue(listOf(track), 0)
+            return
+        }
+        val insertIdx = (player.currentMediaItemIndex + 1).coerceIn(0, mutableQueue.size)
+        mutableQueue.add(insertIdx, track)
+        player.addMediaItem(insertIdx, MediaItem.fromUri(track.uri))
+        onQueueChangedListener?.invoke()
+    }
+
+    fun addTracksToQueueEnd(tracks: List<Track>) {
+        if (tracks.isEmpty()) return
+        if (mutableQueue.isEmpty()) {
+            playQueue(tracks, 0)
+            return
+        }
+        mutableQueue.addAll(tracks)
+        player.addMediaItems(tracks.map { MediaItem.fromUri(it.uri) })
+        onQueueChangedListener?.invoke()
+    }
+
+    fun moveQueueItem(from: Int, to: Int) {
+        if (from !in mutableQueue.indices || to !in mutableQueue.indices || from == to) return
+        val item = mutableQueue.removeAt(from)
+        mutableQueue.add(to, item)
+        player.moveMediaItem(from, to)
+        onQueueChangedListener?.invoke()
+    }
+
+    fun removeQueueItem(index: Int) {
+        if (index !in mutableQueue.indices) return
+        mutableQueue.removeAt(index)
+        player.removeMediaItem(index)
+        if (mutableQueue.isEmpty()) {
+            currentTrack = null
+            player.pause()
+        } else {
+            val idx = player.currentMediaItemIndex
+            if (idx in mutableQueue.indices) {
+                currentTrack = mutableQueue[idx]
+            }
+        }
+        refreshNotification()
+        updateWidget()
+        onQueueChangedListener?.invoke()
+    }
+
+    fun jumpToQueueIndex(index: Int) {
+        if (index !in mutableQueue.indices) return
+        clearAbLoop()
+        player.seekTo(index, 0L)
+        playWithOptionalFade()
+        handleNewTrack(mutableQueue[index])
     }
 
     private fun handleNewTrack(track: Track) {
         currentTrack = track
+        store.lastTrackId = track.id
         store.incrementPlayCount(track.id)
         val theme = MusicThemes.PRESETS.getOrElse(store.themeIndex) { MusicThemes.PRESETS.first() }
         AlbumArtLoader.loadAsync(this, track.uriString, theme) { bmp ->
@@ -283,11 +474,13 @@ class MusicPlaybackService : Service() {
                 currentArt = bmp
                 updateMediaMetadata()
                 refreshNotification()
+                updateWidget()
             }
         }
         updateMediaMetadata()
         updatePlaybackState()
         refreshNotification()
+        updateWidget()
         onTrackChangedListener?.invoke(track)
     }
 
@@ -321,10 +514,22 @@ class MusicPlaybackService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_PREV -> if (queue.isNotEmpty()) player.seekToPreviousMediaItem()
-            ACTION_NEXT -> if (queue.isNotEmpty()) player.seekToNextMediaItem()
+            ACTION_PREV -> if (mutableQueue.isNotEmpty()) player.seekToPreviousMediaItem()
+            ACTION_NEXT -> if (mutableQueue.isNotEmpty()) player.seekToNextMediaItem()
             ACTION_TOGGLE -> {
-                if (player.isPlaying) player.pause() else if (currentTrack != null) player.play()
+                if (player.isPlaying) {
+                    pauseWithOptionalFade()
+                } else if (currentTrack != null) {
+                    playWithOptionalFade()
+                } else {
+                    // Cold-start from widget: load cached library and resume!
+                    val cached = store.loadCachedTracks()
+                    if (cached.isNotEmpty()) {
+                        val lastId = store.lastTrackId
+                        val startIdx = cached.indexOfFirst { it.id == lastId }.coerceAtLeast(0)
+                        playQueue(cached, startIdx, if (startIdx > 0 || cached[0].id == lastId) store.lastTrackPosMs else 0L)
+                    }
+                }
             }
             ACTION_LIKE -> toggleTagFromService(PlaylistTag.LIKE)
             ACTION_STAR -> toggleTagFromService(PlaylistTag.STAR)
@@ -339,6 +544,18 @@ class MusicPlaybackService : Service() {
             }
         }
         return START_STICKY
+    }
+
+    private fun updateWidget() {
+        val track = currentTrack
+        val isPlaying = ::player.isInitialized && player.isPlaying
+        MusicWidgetProvider.updateAllWidgets(
+            context = this,
+            title = track?.title ?: getString(R.string.app_name),
+            artist = track?.artist ?: getString(R.string.ready_to_play),
+            isPlaying = isPlaying,
+            cover = currentArt
+        )
     }
 
     private fun updateMediaMetadata() {
@@ -382,7 +599,7 @@ class MusicPlaybackService : Service() {
 
         val pbBuilder = PlaybackStateCompat.Builder()
             .setActions(actions)
-            .setState(state, pos, if (isPlaying) 1.0f else 0.0f)
+            .setState(state, pos, if (isPlaying) store.playbackSpeed else 0.0f)
             .addCustomAction(
                 PlaybackStateCompat.CustomAction.Builder(
                     ACTION_LIKE,
@@ -429,7 +646,6 @@ class MusicPlaybackService : Service() {
         val playIcon = if (isPlaying) R.drawable.ic_pause else R.drawable.ic_play_arrow
         val heartIcon = if (liked) R.drawable.ic_heart_filled else R.drawable.ic_heart_outline
 
-        // 关键：使用原生 MediaStyle + MediaSession Token（不使用 CustomRemoteViews），让系统将其放进独立媒体控制面板！
         val mediaStyle = MediaNotificationCompat.MediaStyle()
             .setMediaSession(mediaSession.sessionToken)
             .setShowActionsInCompactView(0, 1, 2)
@@ -468,7 +684,9 @@ class MusicPlaybackService : Service() {
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onDestroy() {
+        cancelFade()
         mainHandler.removeCallbacks(progressPushRunnable)
+        mainHandler.removeCallbacks(abCheckRunnable)
         wakeLock?.let { if (it.isHeld) it.release() }
         runCatching { loudnessEnhancer?.release() }
         runCatching { equalizer?.release() }
