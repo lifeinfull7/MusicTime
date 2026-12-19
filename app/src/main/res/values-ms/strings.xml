@@ -107,4 +107,14 @@
     <string name="qs_tile_sub">Add MusicTime launch button to Quick Settings</string>
     <string name="language_sub">10 languages supported</string>
     <string name="backup_sub">Export or restore playlists, stats, and lyrics</string>
+    <string name="unknown_artist">Unknown Artist</string>
+    <string name="unknown_album">Unknown Album</string>
+    <string name="scanning_folder">Scanning audio folders...</string>
+    <string name="scan_done_count">Loaded %1$d tracks</string>
+    <string name="manage_folders">Manage Imported Folders</string>
+    <string name="folder_view_mode_label">Folder Display Mode</string>
+    <string name="folder_mode_tree">Root Path Hierarchy</string>
+    <string name="folder_mode_flat">Song Folders (Flat)</string>
+    <string name="toggle_tree_label">Root ⇄</string>
+    <string name="toggle_flat_label">Songs Dir ⇄</string>
 </resources>

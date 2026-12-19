@@ -16,17 +16,18 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.util.DisplayMetrics
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
-import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -50,14 +51,28 @@ import androidx.documentfile.provider.DocumentFile
 import androidx.media3.common.C
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.LinearSmoothScroller
 import androidx.recyclerview.widget.RecyclerView
+import androidx.viewpager2.widget.ViewPager2
+import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
-import kotlin.math.abs
 
 class MainActivity : AppCompatActivity() {
 
-    private val tabKeys = listOf("SONGS", "PLAYLISTS", "FOLDERS", "ARTISTS", "ALBUMS", "RECENT", "MOST", "HAS_LYRIC")
+    companion object {
+        const val TAB_SONGS = 0
+        const val TAB_PLAYLISTS = 1
+        const val TAB_FOLDERS = 2
+        const val TAB_ARTISTS = 3
+        const val TAB_ALBUMS = 4
+
+        const val SMART_RECENT = "__SMART_RECENT__"
+        const val SMART_MOST = "__SMART_MOST__"
+        const val SMART_LYRIC = "__SMART_LYRIC__"
+    }
+
+    private val tabKeys = listOf("SONGS", "PLAYLISTS", "FOLDERS", "ARTISTS", "ALBUMS")
 
     private lateinit var store: LocalStore
     private var musicService: MusicPlaybackService? = null
@@ -65,22 +80,29 @@ class MainActivity : AppCompatActivity() {
 
     private val bgExecutor = Executors.newSingleThreadExecutor()
     private val allTracks = mutableListOf<Track>()
-    private var currentRenderedQueue: List<Track> = emptyList()
+    private var isScanning = false
+
     private var currentTrack: Track? = null
     private var currentLyrics: List<LyricLine> = emptyList()
     private var currentActiveLyricIndex = -1
     private var lastManualLyricScrollMs = 0L
 
     private var currentSort = SortMode.AZ
-    private var currentTab = "FOLDERS"
-    private var selectedSubGroup: String? = null
-    private var selectedSubIsCustomPlaylist = false
+    private var currentTabIndex = TAB_FOLDERS
     private var searchQuery = ""
     private var isSearchVisible = false
     private var isNowPlayingOpen = false
     private var isLyricsPageOpen = false
     private var isSettingsOpen = false
+    private var isLyricEditorOpen = false
     private var userSeekingProgress = false
+
+    // Per-tab drill-down states (kept independently so ViewPager2 swiping ALWAYS works!)
+    private var selectedPlaylistId: String? = null
+    private var selectedPlaylistIsCustom = false
+    private var selectedFolderPath: String? = null // In Tree mode: "美丽新世界/风景系"; in Flat mode: leaf folderName
+    private var selectedArtist: String? = null
+    private var selectedAlbum: String? = null
 
     private val handler = Handler(Looper.getMainLooper())
     private var sleepRunnable: Runnable? = null
@@ -93,12 +115,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var searchInput: EditText
     private lateinit var tabScroll: HorizontalScrollView
     private lateinit var pillTabRow: LinearLayout
-    private val pillTabViews = mutableMapOf<String, TextView>()
-    private lateinit var subBackBar: LinearLayout
-    private lateinit var subBackTitle: TextView
-    private lateinit var libraryRecycler: RecyclerView
-    private lateinit var libraryGridManager: GridLayoutManager
-    private lateinit var libraryAdapter: LibraryAdapter
+    private val pillTabViews = mutableListOf<TextView>()
+
+    private lateinit var viewPager: ViewPager2
+    private val pageHolders = arrayOfNulls<TabPageHolder>(5)
+    private lateinit var searchRecycler: RecyclerView
+    private lateinit var searchAdapter: LibraryAdapter
+    private var searchRenderedQueue: List<Track> = emptyList()
     private lateinit var indexSidebar: LinearLayout
     private lateinit var indexBubble: TextView
 
@@ -130,7 +153,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var npLyricPillBtn: TextView
     private lateinit var npDesktopLyricBtn: TextView
 
-    // Full-screen Scrollable Lyrics mode (Lark-style)
+    // Full-screen Scrollable Lyrics mode
     private lateinit var npLyricsMode: LinearLayout
     private lateinit var lyrMiniCover: ImageView
     private lateinit var lyrMiniTitle: TextView
@@ -142,8 +165,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var lyrEditBtn: ImageView
     private lateinit var lyrMoreBtn: ImageView
     private lateinit var lyrRecycler: RecyclerView
+    private lateinit var lyrLayoutManager: LinearLayoutManager
     private lateinit var lyrAdapter: LyricListAdapter
     private lateinit var lyrEmptyBox: LinearLayout
+
+    // Full-screen Smooth-Scrolling Lyric Editor page
+    private lateinit var lyricEditorScreen: LinearLayout
+    private lateinit var lyricEditorTitle: TextView
+    private lateinit var lyricEditorInput: EditText
+    private var lyricEditorTrack: Track? = null
 
     // Full-screen Clean Settings page
     private lateinit var settingsScreen: LinearLayout
@@ -152,6 +182,105 @@ class MainActivity : AppCompatActivity() {
     private var settingsStatsOpenTv: TextView? = null
 
     private var lyricImportTargetTrack: Track? = null
+
+    inner class TabPageHolder(val tabIndex: Int) {
+        val root = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        val subBackBar = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(4), dp(10), dp(6))
+            visibility = View.GONE
+        }
+        val subBackBtn = ImageView(this@MainActivity).apply {
+            setImageResource(R.drawable.ic_back)
+            setPadding(dp(6), dp(6), dp(10), dp(6))
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+            setOnClickListener { stepBackInTab(tabIndex) }
+        }
+        val subBackTitle = TextView(this@MainActivity).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, scaledSp(16f))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        var renderedQueue: List<Track> = emptyList()
+        val adapter = LibraryAdapter(
+            context = this@MainActivity,
+            onFolderClick = { card ->
+                selectedFolderPath = card.key
+                renderTab(TAB_FOLDERS)
+            },
+            onPlaylistClick = { card ->
+                if (card.isCreateAction) {
+                    showCreateOrEditPlaylistDialog(null)
+                } else {
+                    selectedPlaylistId = card.id
+                    selectedPlaylistIsCustom = card.isCustom
+                    renderTab(TAB_PLAYLISTS)
+                }
+            },
+            onPlaylistMenuClick = { card -> showCustomPlaylistMenu(card) },
+            onArtistClick = { artist ->
+                selectedArtist = artist
+                renderTab(TAB_ARTISTS)
+            },
+            onAlbumClick = { album ->
+                selectedAlbum = album
+                renderTab(TAB_ALBUMS)
+            },
+            onTrackClick = { track, queueIdx ->
+                if (renderedQueue.isNotEmpty() && queueIdx in renderedQueue.indices) {
+                    musicService?.playQueue(renderedQueue, queueIdx)
+                    syncCurrentTrackUi(track)
+                    renderAllTabs()
+                }
+            },
+            onTrackMenuClick = { track -> showTrackQuickTagDialog(track) }
+        )
+        val gridManager = GridLayoutManager(this@MainActivity, 2).apply {
+            spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
+                override fun getSpanSize(position: Int): Int {
+                    return if (adapter.isTwoColumnItem(position)) 1 else 2
+                }
+            }
+        }
+        val recycler = RecyclerView(this@MainActivity).apply {
+            layoutManager = gridManager
+            adapter = this@TabPageHolder.adapter
+            setPadding(dp(10), dp(2), dp(4), dp(12))
+            clipToPadding = false
+            itemAnimator = null
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+
+        init {
+            subBackBar.addView(subBackBtn)
+            subBackBar.addView(subBackTitle)
+            root.addView(subBackBar)
+            root.addView(recycler)
+        }
+    }
+
+    private inner class TabPagerAdapter : RecyclerView.Adapter<TabPagerAdapter.PageVH>() {
+        override fun getItemCount(): Int = tabKeys.size
+        override fun getItemViewType(position: Int): Int = position
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): PageVH {
+            val holder = pageHolders[viewType] ?: TabPageHolder(viewType).also { pageHolders[viewType] = it }
+            (holder.root.parent as? ViewGroup)?.removeView(holder.root)
+            return PageVH(holder.root)
+        }
+        override fun onBindViewHolder(holder: PageVH, position: Int) {
+            renderTab(position)
+        }
+        inner class PageVH(view: View) : RecyclerView.ViewHolder(view)
+    }
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -162,12 +291,15 @@ class MainActivity : AppCompatActivity() {
             musicService?.setAntiDuckMode(store.antiDuckEnabled)
             musicService?.setBassStrength(store.bassBoostStrength)
             musicService?.onTrackChangedListener = { track ->
-                runOnUiThread { syncCurrentTrackUi(track) }
+                runOnUiThread {
+                    syncCurrentTrackUi(track)
+                    renderAllTabs()
+                }
             }
             musicService?.onPlaylistChangedListener = { _, _, _ ->
                 runOnUiThread {
                     refreshMoodButtonsUi()
-                    if (currentTab == "PLAYLISTS") renderContent()
+                    renderTab(TAB_PLAYLISTS)
                 }
             }
             musicService?.onPlayStateChangedListener = { isPlaying ->
@@ -185,12 +317,15 @@ class MainActivity : AppCompatActivity() {
 
     private val pickFolderLauncher = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri: Uri? ->
         if (uri != null) {
-            runCatching {
-                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+                .onFailure {
+                    runCatching { contentResolver.takePersistableUriPermission(uri, flags) }
+                }
             store.addFolderUri(uri.toString())
-            reloadLibraryAsync()
-            Toast.makeText(this, getString(R.string.folder_imported), Toast.LENGTH_SHORT).show()
+            selectedFolderPath = null
+            Toast.makeText(this, getString(R.string.scanning_folder), Toast.LENGTH_SHORT).show()
+            reloadLibraryAsync(notifyOnDone = true)
             if (isSettingsOpen) renderSettingsContent()
         }
     }
@@ -201,10 +336,13 @@ class MainActivity : AppCompatActivity() {
             val text = LyricEngine.readUriText(this, uri)
             if (text.isNotBlank()) {
                 store.saveLyric(target.id, text)
+                if (isLyricEditorOpen && lyricEditorTrack?.id == target.id) {
+                    lyricEditorInput.setText(text)
+                }
                 if (currentTrack?.id == target.id) {
                     applyLyricsToUi(text)
                 }
-                renderContent()
+                renderAllTabs()
                 Toast.makeText(this, getString(R.string.saved), Toast.LENGTH_SHORT).show()
             } else {
                 Toast.makeText(this, getString(R.string.restore_fail), Toast.LENGTH_SHORT).show()
@@ -230,7 +368,7 @@ class MainActivity : AppCompatActivity() {
                     musicService?.setAntiDuckMode(store.antiDuckEnabled)
                     musicService?.setBassStrength(store.bassBoostStrength)
                     musicService?.applyPlayMode(store.playMode)
-                    renderContent()
+                    reloadLibraryAsync()
                     if (isSettingsOpen) renderSettingsContent()
                     Toast.makeText(this, getString(R.string.restore_ok), Toast.LENGTH_SHORT).show()
                 }.onFailure {
@@ -240,9 +378,9 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private val tickRunnable = object : Runnable {
+    // Fast 200ms UI lyric & progress sync
+    private val fastSyncRunnable = object : Runnable {
         override fun run() {
-            store.appOpenSeconds += 1
             val player = musicService?.player
             if (player != null) {
                 val pos = player.currentPosition.coerceAtLeast(0L)
@@ -251,17 +389,13 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     currentTrack?.durationMs ?: 0L
                 }
-                if (player.isPlaying) {
-                    store.totalPlaySeconds += 1
+                if (player.isPlaying && currentLyrics.isNotEmpty()) {
                     val idx = LyricEngine.findActiveIndex(currentLyrics, pos)
                     if (idx != currentActiveLyricIndex && idx in currentLyrics.indices) {
                         currentActiveLyricIndex = idx
                         lyrAdapter.updateActive(idx)
-                        if (isLyricsPageOpen && System.currentTimeMillis() - lastManualLyricScrollMs > 4000L) {
-                            (lyrRecycler.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(
-                                idx,
-                                (lyrRecycler.height / 4).coerceAtLeast(dp(40))
-                            )
+                        if (isLyricsPageOpen && System.currentTimeMillis() - lastManualLyricScrollMs > 3000L) {
+                            centerLyricLine(idx, smooth = true)
                         }
                         val lineText = currentLyrics[idx].text
                         if (LyricOverlayService.isShowing && lineText.isNotEmpty()) {
@@ -283,6 +417,17 @@ class MainActivity : AppCompatActivity() {
                     lyrMiniProgress.progress = pos.coerceAtMost(dur).toInt()
                 }
             }
+            handler.postDelayed(this, 200L)
+        }
+    }
+
+    // 1-second listening stats ticker
+    private val statsTickRunnable = object : Runnable {
+        override fun run() {
+            store.appOpenSeconds += 1
+            if (musicService?.player?.isPlaying == true) {
+                store.totalPlaySeconds += 1
+            }
             if (isSettingsOpen) {
                 settingsStatsPlayTv?.text = formatSeconds(store.totalPlaySeconds)
                 settingsStatsOpenTv?.text = formatSeconds(store.appOpenSeconds)
@@ -301,19 +446,18 @@ class MainActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when {
+                    isLyricEditorOpen -> closeLyricEditor()
                     isSettingsOpen -> closeSettingsPage()
                     isNowPlayingOpen && isLyricsPageOpen -> closeLyricsMode()
                     isNowPlayingOpen -> closeNowPlaying()
-                    selectedSubGroup != null -> {
-                        selectedSubGroup = null
-                        selectedSubIsCustomPlaylist = false
-                        renderContent()
-                    }
+                    isSearchVisible && searchQuery.isNotEmpty() -> searchInput.setText("")
                     isSearchVisible -> {
                         isSearchVisible = false
                         searchBarContainer.visibility = View.GONE
-                        searchInput.setText("")
+                        searchRecycler.visibility = View.GONE
+                        viewPager.visibility = View.VISIBLE
                     }
+                    hasSubStateInTab(currentTabIndex) -> stepBackInTab(currentTabIndex)
                     else -> finish()
                 }
             }
@@ -324,7 +468,8 @@ class MainActivity : AppCompatActivity() {
         bindService(svcIntent, serviceConnection, BIND_AUTO_CREATE)
 
         reloadLibraryAsync()
-        handler.post(tickRunnable)
+        handler.post(fastSyncRunnable)
+        handler.post(statsTickRunnable)
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -363,6 +508,7 @@ class MainActivity : AppCompatActivity() {
 
         buildLibraryScreen()
         buildNowPlayingScreen()
+        buildLyricEditorScreen()
         buildSettingsScreen()
 
         indexBubble = TextView(this).apply {
@@ -376,10 +522,12 @@ class MainActivity : AppCompatActivity() {
 
         rootFrame.addView(libraryScreen, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         rootFrame.addView(playerScreen, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        rootFrame.addView(lyricEditorScreen, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         rootFrame.addView(settingsScreen, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         rootFrame.addView(indexBubble, FrameLayout.LayoutParams(dp(64), dp(64), Gravity.CENTER))
 
         playerScreen.visibility = View.GONE
+        lyricEditorScreen.visibility = View.GONE
         settingsScreen.visibility = View.GONE
         setContentView(rootFrame)
     }
@@ -410,7 +558,13 @@ class MainActivity : AppCompatActivity() {
         val searchIcon = topIconBtn(R.drawable.ic_search) {
             isSearchVisible = !isSearchVisible
             searchBarContainer.visibility = if (isSearchVisible) View.VISIBLE else View.GONE
-            if (!isSearchVisible) searchInput.setText("") else searchInput.requestFocus()
+            if (!isSearchVisible) {
+                searchInput.setText("")
+                searchRecycler.visibility = View.GONE
+                viewPager.visibility = View.VISIBLE
+            } else {
+                searchInput.requestFocus()
+            }
         }
         val sortIcon = topIconBtn(R.drawable.ic_sort) { showSortDialog() }
         val settingsIcon = topIconBtn(R.drawable.ic_settings) { openSettingsPage() }
@@ -422,7 +576,7 @@ class MainActivity : AppCompatActivity() {
         libraryTopBar.addView(settingsIcon)
         libraryScreen.addView(libraryTopBar)
 
-        // Expandable search bar
+        // Expandable Search Bar
         searchBarContainer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(16), dp(2), dp(16), dp(8))
@@ -439,14 +593,14 @@ class MainActivity : AppCompatActivity() {
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
                 override fun afterTextChanged(s: Editable?) {
                     searchQuery = s?.toString()?.trim().orEmpty()
-                    renderContent()
+                    updateSearchOverlay()
                 }
             })
         }
         searchBarContainer.addView(searchInput)
         libraryScreen.addView(searchBarContainer)
 
-        // Horizontal Pill Tabs
+        // Horizontal 5-Pill Tab Bar (歌曲 | 歌单 | 文件夹 | 艺术家 | 专辑)
         tabScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             setPadding(dp(12), dp(4), dp(12), dp(6))
@@ -458,96 +612,61 @@ class MainActivity : AppCompatActivity() {
         tabScroll.addView(pillTabRow)
         libraryScreen.addView(tabScroll)
 
-        // Subgroup back bar (hidden at top level)
-        subBackBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(4), dp(12), dp(6))
-            visibility = View.GONE
-        }
-        val subBackBtn = ImageView(this).apply {
-            setImageResource(R.drawable.ic_back)
-            setPadding(dp(6), dp(6), dp(10), dp(6))
-            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
-            setOnClickListener {
-                selectedSubGroup = null
-                selectedSubIsCustomPlaylist = false
-                renderContent()
-            }
-        }
-        subBackTitle = TextView(this).apply {
-            typeface = Typeface.DEFAULT_BOLD
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, scaledSp(16.5f))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        subBackBar.addView(subBackBtn)
-        subBackBar.addView(subBackTitle)
-        libraryScreen.addView(subBackBar)
-
-        // Middle area: Swipeable RecyclerView + Draggable A-Z Sidebar
+        // Middle Area: ViewPager2 (real finger-following horizontal scrolling!) + Search Overlay + A-Z Sidebar
         val midRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
 
-        libraryAdapter = LibraryAdapter(
-            context = this,
-            onFolderClick = { folder ->
-                selectedSubGroup = folder
-                selectedSubIsCustomPlaylist = false
-                renderContent()
-            },
-            onPlaylistClick = { card ->
-                if (card.isCreateAction) {
-                    showCreateOrEditPlaylistDialog(null)
-                } else {
-                    selectedSubGroup = card.id
-                    selectedSubIsCustomPlaylist = card.isCustom
-                    renderContent()
-                }
-            },
-            onPlaylistMenuClick = { card ->
-                showCustomPlaylistMenu(card)
-            },
-            onGroupClick = { key ->
-                selectedSubGroup = key
-                selectedSubIsCustomPlaylist = false
-                renderContent()
-            },
-            onTrackClick = { track, queueIdx ->
-                if (currentRenderedQueue.isNotEmpty() && queueIdx in currentRenderedQueue.indices) {
-                    musicService?.playQueue(currentRenderedQueue, queueIdx)
-                    syncCurrentTrackUi(track)
-                    renderContent()
-                }
-            },
-            onTrackMenuClick = { track ->
-                showTrackQuickTagDialog(track)
-            }
-        )
-
-        libraryGridManager = GridLayoutManager(this, 2).apply {
-            spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
-                override fun getSpanSize(position: Int): Int {
-                    return when (libraryAdapter.getItemViewType(position)) {
-                        LibraryAdapter.TYPE_FOLDER, LibraryAdapter.TYPE_PLAYLIST -> 1
-                        else -> 2
-                    }
-                }
-            }
-        }
-
-        libraryRecycler = RecyclerView(this).apply {
-            layoutManager = libraryGridManager
-            adapter = libraryAdapter
-            setPadding(dp(12), dp(2), dp(4), dp(12))
-            clipToPadding = false
-            itemAnimator = null
+        val pagerContainer = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
         }
-        attachHorizontalTabSwipe(libraryRecycler)
+
+        for (i in tabKeys.indices) {
+            pageHolders[i] = TabPageHolder(i)
+        }
+
+        viewPager = ViewPager2(this).apply {
+            orientation = ViewPager2.ORIENTATION_HORIZONTAL
+            offscreenPageLimit = 4
+            adapter = TabPagerAdapter()
+            setCurrentItem(currentTabIndex, false)
+            registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
+                override fun onPageSelected(position: Int) {
+                    currentTabIndex = position
+                    updateTabPillsVisual()
+                    scrollTabIntoView(position)
+                }
+            })
+        }
+
+        searchAdapter = LibraryAdapter(
+            context = this,
+            onFolderClick = {},
+            onPlaylistClick = {},
+            onPlaylistMenuClick = {},
+            onArtistClick = {},
+            onAlbumClick = {},
+            onTrackClick = { track, queueIdx ->
+                if (searchRenderedQueue.isNotEmpty() && queueIdx in searchRenderedQueue.indices) {
+                    musicService?.playQueue(searchRenderedQueue, queueIdx)
+                    syncCurrentTrackUi(track)
+                    updateSearchOverlay()
+                }
+            },
+            onTrackMenuClick = { track -> showTrackQuickTagDialog(track) }
+        )
+        searchRecycler = RecyclerView(this).apply {
+            layoutManager = LinearLayoutManager(this@MainActivity)
+            adapter = searchAdapter
+            setPadding(dp(10), dp(2), dp(4), dp(12))
+            clipToPadding = false
+            itemAnimator = null
+            visibility = View.GONE
+        }
+
+        pagerContainer.addView(viewPager, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        pagerContainer.addView(searchRecycler, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
         // Draggable Right-Side A-Z Index Bar
         indexSidebar = LinearLayout(this).apply {
@@ -557,17 +676,16 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(dp(24), ViewGroup.LayoutParams.MATCH_PARENT)
         }
         PinyinIndexer.LETTERS.forEach { ch ->
-            val tv = TextView(this).apply {
+            indexSidebar.addView(TextView(this).apply {
                 text = ch
                 gravity = Gravity.CENTER
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-            }
-            indexSidebar.addView(tv)
+            })
         }
         setupDraggableIndexBar()
 
-        midRow.addView(libraryRecycler)
+        midRow.addView(pagerContainer)
         midRow.addView(indexSidebar)
         libraryScreen.addView(midRow)
 
@@ -632,71 +750,6 @@ class MainActivity : AppCompatActivity() {
         libraryScreen.addView(miniBar)
     }
 
-    private fun attachHorizontalTabSwipe(rv: RecyclerView) {
-        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
-        val minSwipePx = dp(52)
-        var downX = 0f
-        var downY = 0f
-        var tracking = false
-
-        rv.addOnItemTouchListener(object : RecyclerView.SimpleOnItemTouchListener() {
-            override fun onInterceptTouchEvent(rv: RecyclerView, e: MotionEvent): Boolean {
-                when (e.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        downX = e.x
-                        downY = e.y
-                        tracking = true
-                    }
-                    MotionEvent.ACTION_MOVE -> {
-                        if (!tracking) return false
-                        val dx = e.x - downX
-                        val dy = e.y - downY
-                        if (abs(dy) > touchSlop && abs(dy) > abs(dx)) {
-                            tracking = false
-                        } else if (abs(dx) > minSwipePx && abs(dx) > abs(dy) * 1.5f) {
-                            tracking = false
-                            handleHorizontalSwipe(dx < 0)
-                            return true
-                        }
-                    }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        tracking = false
-                    }
-                }
-                return false
-            }
-        })
-    }
-
-    private fun handleHorizontalSwipe(swipeLeft: Boolean) {
-        if (searchQuery.isNotEmpty()) return
-        if (selectedSubGroup != null) {
-            if (!swipeLeft) {
-                selectedSubGroup = null
-                selectedSubIsCustomPlaylist = false
-                renderContent()
-            }
-            return
-        }
-        val curIdx = tabKeys.indexOf(currentTab)
-        if (curIdx < 0) return
-        val nextIdx = if (swipeLeft) (curIdx + 1).coerceAtMost(tabKeys.lastIndex) else (curIdx - 1).coerceAtLeast(0)
-        if (nextIdx != curIdx) {
-            currentTab = tabKeys[nextIdx]
-            renderTabs()
-            scrollTabIntoView(currentTab)
-            renderContent()
-        }
-    }
-
-    private fun scrollTabIntoView(tabKey: String) {
-        val v = pillTabViews[tabKey] ?: return
-        tabScroll.post {
-            val targetX = (v.left - (tabScroll.width - v.width) / 2).coerceAtLeast(0)
-            tabScroll.smoothScrollTo(targetX, 0)
-        }
-    }
-
     private fun setupDraggableIndexBar() {
         var lastLetter = ""
         indexSidebar.setOnTouchListener { v, event ->
@@ -713,9 +766,15 @@ class MainActivity : AppCompatActivity() {
                     indexBubble.visibility = View.VISIBLE
                     if (letter != lastLetter) {
                         lastLetter = letter
-                        val targetPos = libraryAdapter.findPositionForLetter(letter)
-                        if (targetPos >= 0) {
-                            libraryGridManager.scrollToPositionWithOffset(targetPos, 0)
+                        if (searchQuery.isNotEmpty()) {
+                            val target = searchAdapter.findPositionForLetter(letter)
+                            if (target >= 0) (searchRecycler.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(target, 0)
+                        } else {
+                            val page = pageHolders[currentTabIndex]
+                            if (page != null) {
+                                val target = page.adapter.findPositionForLetter(letter)
+                                if (target >= 0) page.gridManager.scrollToPositionWithOffset(target, 0)
+                            }
                         }
                     }
                     true
@@ -726,6 +785,41 @@ class MainActivity : AppCompatActivity() {
                     true
                 }
                 else -> false
+            }
+        }
+    }
+
+    private fun hasSubStateInTab(tabIndex: Int): Boolean = when (tabIndex) {
+        TAB_PLAYLISTS -> selectedPlaylistId != null
+        TAB_FOLDERS -> !selectedFolderPath.isNullOrEmpty()
+        TAB_ARTISTS -> selectedArtist != null
+        TAB_ALBUMS -> selectedAlbum != null
+        else -> false
+    }
+
+    private fun stepBackInTab(tabIndex: Int) {
+        when (tabIndex) {
+            TAB_PLAYLISTS -> {
+                selectedPlaylistId = null
+                selectedPlaylistIsCustom = false
+                renderTab(TAB_PLAYLISTS)
+            }
+            TAB_FOLDERS -> {
+                val cur = selectedFolderPath
+                if (store.folderViewMode == 0 && cur != null && cur.contains('/')) {
+                    selectedFolderPath = cur.substringBeforeLast('/')
+                } else {
+                    selectedFolderPath = null
+                }
+                renderTab(TAB_FOLDERS)
+            }
+            TAB_ARTISTS -> {
+                selectedArtist = null
+                renderTab(TAB_ARTISTS)
+            }
+            TAB_ALBUMS -> {
+                selectedAlbum = null
+                renderTab(TAB_ALBUMS)
             }
         }
     }
@@ -779,7 +873,6 @@ class MainActivity : AppCompatActivity() {
         topNav.addView(moreBtn)
         npArtMode.addView(topNav)
 
-        // Cover Art Card (Tap to open Full-Screen Scrollable Lyrics!)
         npCoverCard = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply {
                 setMargins(dp(10), dp(10), dp(10), dp(14))
@@ -795,7 +888,6 @@ class MainActivity : AppCompatActivity() {
         npCoverCard.addView(npCoverImg)
         npArtMode.addView(npCoverCard)
 
-        // Title + Artist + Heart
         val infoRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -832,7 +924,6 @@ class MainActivity : AppCompatActivity() {
         infoRow.addView(npHeartTopBtn)
         npArtMode.addView(infoRow)
 
-        // 5 Quick Playlist Mood Buttons
         npMoodRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -859,7 +950,6 @@ class MainActivity : AppCompatActivity() {
         }
         npArtMode.addView(npMoodRow)
 
-        // Progress SeekBar
         npSeekBar = SeekBar(this).apply {
             max = 100
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
@@ -892,7 +982,6 @@ class MainActivity : AppCompatActivity() {
         npArtMode.addView(npSeekBar)
         npArtMode.addView(timeRow)
 
-        // Playback controls
         val ctrlRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -925,7 +1014,6 @@ class MainActivity : AppCompatActivity() {
         ctrlRow.addView(nextBtn)
         npArtMode.addView(ctrlRow)
 
-        // Bottom Bar: EQ | 0%~200% Volume Pill | PlayMode
         val bottomRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -988,7 +1076,7 @@ class MainActivity : AppCompatActivity() {
         bottomRow.addView(npModeBtn)
         npArtMode.addView(bottomRow)
 
-        // --- Mode 2: Full-Screen Scrollable Lyrics Page (Lark-style) ---
+        // --- Mode 2: Full-Screen Scrollable Lyrics Page ---
         npLyricsMode = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -1045,7 +1133,7 @@ class MainActivity : AppCompatActivity() {
 
         lyrCardSurface = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), dp(16))
+            setPadding(dp(20), dp(8), dp(20), dp(12))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
         val lyrChevron = ImageView(this).apply {
@@ -1058,7 +1146,7 @@ class MainActivity : AppCompatActivity() {
         val lyrHeaderRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(6), 0, dp(10))
+            setPadding(0, dp(6), 0, dp(8))
         }
         lyrHeaderTitle = TextView(this).apply {
             text = getString(R.string.btn_lyric)
@@ -1071,7 +1159,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(8), dp(8), dp(8), dp(8))
             layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
             setOnClickListener {
-                currentTrack?.let { showLyricEditorDialog(it) }
+                currentTrack?.let { openLyricEditor(it) }
                     ?: Toast.makeText(this@MainActivity, getString(R.string.play_first_hint), Toast.LENGTH_SHORT).show()
             }
         }
@@ -1085,15 +1173,44 @@ class MainActivity : AppCompatActivity() {
         lyrHeaderRow.addView(lyrEditBtn)
         lyrHeaderRow.addView(lyrMoreBtn)
 
-        lyrAdapter = LyricListAdapter(this) { line ->
+        // Instant click-to-center & seek (0ms delay!)
+        lyrAdapter = LyricListAdapter(this) { idx, line ->
+            lastManualLyricScrollMs = 0L
+            currentActiveLyricIndex = idx
+            lyrAdapter.updateActive(idx)
+            centerLyricLine(idx, smooth = true)
             if (line.timeMs >= 0L) {
                 musicService?.player?.seekTo(line.timeMs)
+                npSeekBar.progress = line.timeMs.toInt().coerceAtMost(npSeekBar.max)
+                npElapsed.text = formatTimeMs(line.timeMs)
+                lyrMiniProgress.progress = line.timeMs.toInt().coerceAtMost(lyrMiniProgress.max)
+            }
+            if (LyricOverlayService.isShowing && line.text.isNotEmpty()) {
+                runCatching {
+                    startService(Intent(this@MainActivity, LyricOverlayService::class.java).apply {
+                        action = LyricOverlayService.ACTION_UPDATE_TEXT
+                        putExtra(LyricOverlayService.EXTRA_TEXT, line.text)
+                    })
+                }
             }
         }
+        lyrLayoutManager = LinearLayoutManager(this)
         lyrRecycler = RecyclerView(this).apply {
-            layoutManager = LinearLayoutManager(this@MainActivity)
+            layoutManager = lyrLayoutManager
             adapter = lyrAdapter
+            clipToPadding = false
+            itemAnimator = null
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            addOnLayoutChangeListener { v, _, top, _, bottom, _, oldTop, _, oldBottom ->
+                val newH = bottom - top
+                val oldH = oldBottom - oldTop
+                if (newH > 0 && newH != oldH) {
+                    val pad = (newH * 0.38f).toInt()
+                    if (v.paddingTop != pad) {
+                        v.setPadding(0, pad, 0, pad)
+                    }
+                }
+            }
             addOnScrollListener(object : RecyclerView.OnScrollListener() {
                 override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
                     if (newState == RecyclerView.SCROLL_STATE_DRAGGING) {
@@ -1118,6 +1235,161 @@ class MainActivity : AppCompatActivity() {
 
         playerScreen.addView(npArtMode, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         playerScreen.addView(npLyricsMode, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+    }
+
+    private fun centerLyricLine(index: Int, smooth: Boolean) {
+        if (index !in currentLyrics.indices) return
+        val h = lyrRecycler.height
+        if (h <= 0) {
+            lyrRecycler.post { centerLyricLine(index, smooth = false) }
+            return
+        }
+        if (!smooth) {
+            val targetOffset = (h / 2) - lyrRecycler.paddingTop - dp(26)
+            lyrLayoutManager.scrollToPositionWithOffset(index, targetOffset)
+            return
+        }
+        val scroller = object : LinearSmoothScroller(this) {
+            override fun calculateDtToFit(
+                viewStart: Int,
+                viewEnd: Int,
+                boxStart: Int,
+                boxEnd: Int,
+                snapPreference: Int
+            ): Int {
+                return (boxStart + (boxEnd - boxStart) / 2) - (viewStart + (viewEnd - viewStart) / 2)
+            }
+
+            override fun calculateSpeedPerPixel(displayMetrics: DisplayMetrics): Float {
+                return 32f / displayMetrics.densityDpi
+            }
+        }
+        scroller.targetPosition = index
+        lyrLayoutManager.startSmoothScroll(scroller)
+    }
+
+    // Dedicated Full-Screen Scrollable Lyric Editor (fixes non-scrolling AlertDialog EditText!)
+    private fun buildLyricEditorScreen() {
+        lyricEditorScreen = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(12), dp(12), dp(10))
+            tag = "LYRIC_EDITOR_TOP"
+        }
+        val backBtn = ImageView(this).apply {
+            setImageResource(R.drawable.ic_back)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
+            setOnClickListener { closeLyricEditor() }
+        }
+        lyricEditorTitle = TextView(this).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, scaledSp(16.5f))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(4)
+                marginEnd = dp(6)
+            }
+        }
+        val importBtn = TextView(this).apply {
+            text = getString(R.string.import_lrc_btn)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, scaledSp(12.5f))
+            tag = "LYRIC_EDITOR_IMPORT"
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(6)
+            }
+            setOnClickListener {
+                lyricImportTargetTrack = lyricEditorTrack
+                importLrcLauncher.launch(arrayOf("*/*"))
+            }
+        }
+        val saveBtn = TextView(this).apply {
+            text = getString(R.string.save)
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            setPadding(dp(14), dp(7), dp(14), dp(7))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, scaledSp(13f))
+            tag = "LYRIC_EDITOR_SAVE"
+            setOnClickListener {
+                val tr = lyricEditorTrack ?: return@setOnClickListener
+                val raw = lyricEditorInput.text.toString()
+                store.saveLyric(tr.id, raw)
+                if (currentTrack?.id == tr.id) {
+                    applyLyricsToUi(raw)
+                }
+                renderAllTabs()
+                Toast.makeText(this@MainActivity, getString(R.string.saved), Toast.LENGTH_SHORT).show()
+                closeLyricEditor()
+            }
+        }
+        topBar.addView(backBtn)
+        topBar.addView(lyricEditorTitle)
+        topBar.addView(importBtn)
+        topBar.addView(saveBtn)
+        lyricEditorScreen.addView(topBar)
+
+        val editorScroll = ScrollView(this).apply {
+            isFillViewport = true
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            setPadding(dp(16), dp(6), dp(16), dp(24))
+            clipToPadding = false
+        }
+        lyricEditorInput = EditText(this).apply {
+            hint = "[00:00.00] LRC..."
+            gravity = Gravity.TOP or Gravity.START
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            isSingleLine = false
+            isVerticalScrollBarEnabled = false
+            setLineSpacing(dp(4).toFloat(), 1.0f)
+            setPadding(dp(14), dp(14), dp(14), dp(48))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, scaledSp(15f))
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        editorScroll.addView(lyricEditorInput)
+        lyricEditorScreen.addView(editorScroll)
+    }
+
+    private fun openLyricEditor(track: Track) {
+        val t = theme()
+        lyricEditorTrack = track
+        isLyricEditorOpen = true
+        lyricEditorScreen.setBackgroundColor(t.pageBg)
+        val topBar = lyricEditorScreen.findViewWithTag<LinearLayout>("LYRIC_EDITOR_TOP")
+        (topBar?.getChildAt(0) as? ImageView)?.setColorFilter(t.textPrimary)
+        lyricEditorTitle.text = track.title
+        lyricEditorTitle.setTextColor(t.textPrimary)
+        val importBtn = lyricEditorScreen.findViewWithTag<TextView>("LYRIC_EDITOR_IMPORT")
+        importBtn?.setTextColor(t.textPrimary)
+        importBtn?.background = roundedBg(if (t.isDark) 0x33FFFFFF else 0xFFFFFFFF.toInt(), 16)
+        val saveBtn = lyricEditorScreen.findViewWithTag<TextView>("LYRIC_EDITOR_SAVE")
+        saveBtn?.background = roundedBg(t.accent, 16)
+
+        val cardBg = if (t.isDark) 0xFF23252C.toInt() else 0xFFFFFFFF.toInt()
+        lyricEditorInput.background = roundedBg(cardBg, 16)
+        lyricEditorInput.setTextColor(t.textPrimary)
+        lyricEditorInput.setHintTextColor(t.textSecondary)
+        lyricEditorInput.setText(store.getLyric(track.id))
+
+        lyricEditorScreen.visibility = View.VISIBLE
+        playerScreen.visibility = View.GONE
+        libraryScreen.visibility = View.GONE
+        settingsScreen.visibility = View.GONE
+    }
+
+    private fun closeLyricEditor() {
+        isLyricEditorOpen = false
+        lyricEditorScreen.visibility = View.GONE
+        if (isNowPlayingOpen) {
+            playerScreen.visibility = View.VISIBLE
+        } else {
+            libraryScreen.visibility = View.VISIBLE
+        }
     }
 
     private fun buildSettingsScreen() {
@@ -1164,6 +1436,7 @@ class MainActivity : AppCompatActivity() {
         settingsScreen.visibility = View.VISIBLE
         libraryScreen.visibility = View.GONE
         playerScreen.visibility = View.GONE
+        lyricEditorScreen.visibility = View.GONE
     }
 
     private fun closeSettingsPage() {
@@ -1355,15 +1628,26 @@ class MainActivity : AppCompatActivity() {
             store.autoScanEnabled
         ) { checked ->
             store.autoScanEnabled = checked
+            selectedFolderPath = null
             reloadLibraryAsync()
         }
         addDivider(libCard)
         val folderCnt = store.getImportedFolders().size
         addClickRow(
             libCard,
-            getString(R.string.btn_import_folder),
+            getString(R.string.manage_folders),
             getString(R.string.imported_folders_count, folderCnt)
-        ) { pickFolderLauncher.launch(null) }
+        ) { showManageFoldersDialog() }
+        addDivider(libCard)
+        val modeDesc = getString(if (store.folderViewMode == 0) R.string.folder_mode_tree else R.string.folder_mode_flat)
+        addClickRow(
+            libCard,
+            getString(R.string.folder_view_mode_label),
+            modeDesc
+        ) {
+            toggleFolderViewMode()
+            renderSettingsContent()
+        }
         settingsContent.addView(libCard)
 
         // Section: Appearance & Shortcuts
@@ -1383,6 +1667,38 @@ class MainActivity : AppCompatActivity() {
         val dataCard = makeCard()
         addClickRow(dataCard, getString(R.string.btn_backup), getString(R.string.backup_sub)) { showBackupDialog() }
         settingsContent.addView(dataCard)
+    }
+
+    private fun showManageFoldersDialog() {
+        val folders = store.getImportedFolders()
+        val items = mutableListOf("+ ${getString(R.string.btn_import_folder)}")
+        folders.forEach { u ->
+            val label = extractTreeDisplayPath(Uri.parse(u))
+            items.add("🗑 $label")
+        }
+        AlertDialog.Builder(this)
+            .setTitle(getString(R.string.manage_folders))
+            .setItems(items.toTypedArray()) { _, which ->
+                if (which == 0) {
+                    pickFolderLauncher.launch(null)
+                } else {
+                    val target = folders[which - 1]
+                    store.removeFolderUri(target)
+                    selectedFolderPath = null
+                    reloadLibraryAsync()
+                    if (isSettingsOpen) renderSettingsContent()
+                }
+            }
+            .setNegativeButton(getString(R.string.cancel), null)
+            .show()
+    }
+
+    private fun toggleFolderViewMode() {
+        store.folderViewMode = if (store.folderViewMode == 0) 1 else 0
+        selectedFolderPath = null
+        renderTab(TAB_FOLDERS)
+        val msg = getString(if (store.folderViewMode == 0) R.string.folder_mode_tree else R.string.folder_mode_flat)
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
     }
 
     private fun topIconBtn(resId: Int, onClick: () -> Unit): ImageView {
@@ -1443,6 +1759,7 @@ class MainActivity : AppCompatActivity() {
         playerScreen.visibility = View.VISIBLE
         libraryScreen.visibility = View.GONE
         settingsScreen.visibility = View.GONE
+        lyricEditorScreen.visibility = View.GONE
         refreshMoodButtonsUi()
     }
 
@@ -1460,12 +1777,7 @@ class MainActivity : AppCompatActivity() {
         currentTrack?.let { resolveAndApplyLyricsAsync(it) }
         renderLyricsEmptyBox()
         if (currentActiveLyricIndex in currentLyrics.indices) {
-            lyrRecycler.post {
-                (lyrRecycler.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(
-                    currentActiveLyricIndex,
-                    (lyrRecycler.height / 4).coerceAtLeast(dp(40))
-                )
-            }
+            lyrRecycler.post { centerLyricLine(currentActiveLyricIndex, smooth = false) }
         }
     }
 
@@ -1528,6 +1840,7 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread {
                     if (currentTrack?.id == track.id) {
                         applyLyricsToUi(found)
+                        renderTab(TAB_PLAYLISTS)
                     }
                 }
             }
@@ -1546,6 +1859,9 @@ class MainActivity : AppCompatActivity() {
         } else {
             lyrRecycler.visibility = View.VISIBLE
             lyrEmptyBox.visibility = View.GONE
+            if (isLyricsPageOpen && currentActiveLyricIndex in currentLyrics.indices) {
+                lyrRecycler.post { centerLyricLine(currentActiveLyricIndex, smooth = false) }
+            }
         }
     }
 
@@ -1572,9 +1888,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 marginEnd = dp(10)
             }
-            setOnClickListener {
-                currentTrack?.let { showLyricEditorDialog(it) }
-            }
+            setOnClickListener { currentTrack?.let { openLyricEditor(it) } }
         }
         val importPill = TextView(this).apply {
             text = "📂 ${getString(R.string.import_lrc_btn)}"
@@ -1602,7 +1916,7 @@ class MainActivity : AppCompatActivity() {
         AlertDialog.Builder(this)
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> showLyricEditorDialog(track)
+                    0 -> openLyricEditor(track)
                     1 -> {
                         lyricImportTargetTrack = track
                         importLrcLauncher.launch(arrayOf("*/*"))
@@ -1650,8 +1964,6 @@ class MainActivity : AppCompatActivity() {
             if (child is TextView) child.setTextColor(t.textPrimary)
             if (child is ImageView && i >= 2) child.setColorFilter(t.textPrimary)
         }
-        (subBackBar.getChildAt(0) as? ImageView)?.setColorFilter(t.textPrimary)
-        subBackTitle.setTextColor(t.textPrimary)
 
         for (i in 0 until indexSidebar.childCount) {
             (indexSidebar.getChildAt(i) as? TextView)?.setTextColor(t.textSecondary)
@@ -1677,7 +1989,6 @@ class MainActivity : AppCompatActivity() {
         val volPill = playerScreen.findViewWithTag<View>("VOL_PILL")
         volPill?.background = roundedBg(pillBgColor, 22)
 
-        // Lyrics screen styling
         lyrMiniTitle.setTextColor(t.textPrimary)
         lyrMiniArtist.setTextColor(t.textSecondary)
         lyrMiniPlayBtn.setColorFilter(t.textPrimary)
@@ -1700,8 +2011,9 @@ class MainActivity : AppCompatActivity() {
         lyrAdapter.submit(currentLyrics, currentActiveLyricIndex, t, store.sizeScaleMode)
         if (currentLyrics.isEmpty()) renderLyricsEmptyBox()
 
-        renderTabs()
-        renderContent()
+        buildTabPills()
+        renderAllTabs()
+        if (searchQuery.isNotEmpty()) updateSearchOverlay()
         if (isSettingsOpen) renderSettingsContent()
 
         if (LyricOverlayService.isShowing) {
@@ -1724,187 +2036,404 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun tabLabelOf(key: String): String = when (key) {
-        "SONGS" -> getString(R.string.tab_songs)
-        "PLAYLISTS" -> getString(R.string.tab_playlists)
-        "FOLDERS" -> getString(R.string.tab_folders)
-        "ARTISTS" -> getString(R.string.tab_artists)
-        "ALBUMS" -> getString(R.string.tab_albums)
-        "RECENT" -> getString(R.string.tab_recent)
-        "MOST" -> getString(R.string.tab_most)
-        "HAS_LYRIC" -> getString(R.string.tab_has_lyric)
-        else -> key
+    private fun tabLabelOf(index: Int): String = when (index) {
+        TAB_SONGS -> getString(R.string.tab_songs)
+        TAB_PLAYLISTS -> getString(R.string.tab_playlists)
+        TAB_FOLDERS -> getString(R.string.tab_folders)
+        TAB_ARTISTS -> getString(R.string.tab_artists)
+        TAB_ALBUMS -> getString(R.string.tab_albums)
+        else -> ""
     }
 
-    private fun renderTabs() {
-        val t = theme()
+    private fun buildTabPills() {
         pillTabRow.removeAllViews()
         pillTabViews.clear()
-        tabKeys.forEach { key ->
-            val active = currentTab == key
+        tabKeys.indices.forEach { idx ->
             val pill = TextView(this).apply {
-                text = tabLabelOf(key)
-                typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-                setTextColor(if (active) Color.WHITE else t.textPrimary)
+                text = tabLabelOf(idx)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, scaledSp(14f))
-                setPadding(dp(16), dp(8), dp(16), dp(8))
-                background = roundedBg(
-                    if (active) t.accent else (if (t.isDark) 0xFF282A33.toInt() else 0xFFFFFFFF.toInt()),
-                    20
-                )
+                setPadding(dp(18), dp(8), dp(18), dp(8))
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     marginEnd = dp(8)
                 }
                 setOnClickListener {
-                    currentTab = key
-                    selectedSubGroup = null
-                    selectedSubIsCustomPlaylist = false
-                    renderTabs()
-                    scrollTabIntoView(key)
-                    renderContent()
+                    currentTabIndex = idx
+                    viewPager.setCurrentItem(idx, true)
+                    updateTabPillsVisual()
+                    scrollTabIntoView(idx)
                 }
             }
-            pillTabViews[key] = pill
+            pillTabViews.add(pill)
             pillTabRow.addView(pill)
+        }
+        updateTabPillsVisual()
+        scrollTabIntoView(currentTabIndex)
+    }
+
+    private fun updateTabPillsVisual() {
+        val t = theme()
+        pillTabViews.forEachIndexed { idx, pill ->
+            val active = idx == currentTabIndex
+            pill.typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            pill.setTextColor(if (active) Color.WHITE else t.textPrimary)
+            pill.background = roundedBg(
+                if (active) t.accent else (if (t.isDark) 0xFF282A33.toInt() else 0xFFFFFFFF.toInt()),
+                20
+            )
         }
     }
 
-    private fun reloadLibraryAsync() {
+    private fun scrollTabIntoView(index: Int) {
+        val v = pillTabViews.getOrNull(index) ?: return
+        tabScroll.post {
+            val targetX = (v.left - (tabScroll.width - v.width) / 2).coerceAtLeast(0)
+            tabScroll.smoothScrollTo(targetX, 0)
+        }
+    }
+
+    // --- Library Scanning (Fast DocumentsContract + Accurate MediaStore/ID3 Metadata + Folder Hierarchy) ---
+    private fun normalizeArtist(raw: String?): String {
+        val s = raw?.trim().orEmpty()
+        if (s.isEmpty() || s.equals("<unknown>", true) || s.equals("unknown", true)) {
+            return getString(R.string.unknown_artist)
+        }
+        return s
+    }
+
+    private fun normalizeAlbum(raw: String?): String {
+        val s = raw?.trim().orEmpty()
+        if (s.isEmpty() || s.equals("<unknown>", true) || s.equals("unknown", true)) {
+            return getString(R.string.unknown_album)
+        }
+        return s
+    }
+
+    private fun isTrashedOrHidden(name: String?): Boolean {
+        if (name.isNullOrBlank()) return true
+        val n = name.trim()
+        return n.startsWith(".trashed-", ignoreCase = true) || n.startsWith(".")
+    }
+
+    private fun relativeFolderPathFromFilePath(filePath: String, fallbackFolder: String): String {
+        if (filePath.isBlank()) return fallbackFolder
+        val parent = File(filePath).parent ?: return fallbackFolder
+        val cleaned = parent
+            .replace(Regex("^/storage/emulated/\d+/?"), "")
+            .replace(Regex("^/storage/[^/]+/?"), "")
+            .replace(Regex("^/sdcard/?"), "")
+            .trim('/')
+        return cleaned.ifEmpty { fallbackFolder }
+    }
+
+    private fun extractTreeDisplayPath(treeUri: Uri): String {
+        val docId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+        if (!docId.isNullOrBlank()) {
+            val afterColon = docId.substringAfter(':', docId).trim('/')
+            if (afterColon.isNotEmpty()) return afterColon
+        }
+        return runCatching { DocumentFile.fromTreeUri(this, treeUri)?.name }.getOrNull()
+            ?: getString(R.string.imported_folder_default)
+    }
+
+    private data class MediaStoreMeta(
+        val id: Long,
+        val title: String,
+        val artist: String,
+        val album: String,
+        val durationMs: Long,
+        val filePath: String,
+        val folderName: String,
+        val folderPath: String,
+        val contentUri: String
+    )
+
+    private fun queryMediaStoreDictionary(): Pair<List<MediaStoreMeta>, Map<String, MediaStoreMeta>> {
+        val list = mutableListOf<MediaStoreMeta>()
+        val byKey = HashMap<String, MediaStoreMeta>()
+        val projection = arrayOf(
+            MediaStore.Audio.Media._ID,
+            MediaStore.Audio.Media.TITLE,
+            MediaStore.Audio.Media.ARTIST,
+            MediaStore.Audio.Media.ALBUM,
+            MediaStore.Audio.Media.DURATION,
+            MediaStore.Audio.Media.BUCKET_DISPLAY_NAME,
+            MediaStore.Audio.Media.MIME_TYPE,
+            MediaStore.Audio.Media.DATA,
+            MediaStore.Audio.Media.DISPLAY_NAME
+        )
+        val selection = "${MediaStore.Audio.Media.IS_MUSIC} != 0"
+        runCatching {
+            contentResolver.query(
+                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                selection,
+                null,
+                null
+            )?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+                val titleCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
+                val artistCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
+                val albumCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
+                val durCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
+                val bucketCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.BUCKET_DISPLAY_NAME)
+                val mimeCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.MIME_TYPE)
+                val dataCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATA)
+                val displayCol = cursor.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME)
+
+                while (cursor.moveToNext()) {
+                    val mime = cursor.getString(mimeCol) ?: ""
+                    if (mime.startsWith("video/")) continue
+                    val displayName = if (displayCol >= 0) (cursor.getString(displayCol) ?: "") else ""
+                    val rawTitle = cursor.getString(titleCol) ?: ""
+                    if (isTrashedOrHidden(displayName.ifBlank { rawTitle })) continue
+                    val filePath = if (dataCol >= 0) (cursor.getString(dataCol) ?: "") else ""
+                    if (filePath.contains("/.trashed-", true) || filePath.contains("/.Trash", true)) continue
+
+                    val id = cursor.getLong(idCol)
+                    val contentUri = Uri.withAppendedPath(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id.toString()).toString()
+                    val baseFromFile = displayName.substringBeforeLast('.').ifBlank { File(filePath).nameWithoutExtension }
+                    val title = rawTitle.takeIf { it.isNotBlank() && !isTrashedOrHidden(it) } ?: baseFromFile.ifBlank { "Unknown" }
+                    val folder = cursor.getString(bucketCol)?.takeIf { it.isNotBlank() }
+                        ?: File(filePath).parentFile?.name
+                        ?: getString(R.string.local_music_default)
+                    val folderPath = relativeFolderPathFromFilePath(filePath, folder)
+                    val artist = normalizeArtist(cursor.getString(artistCol))
+                    val album = normalizeAlbum(cursor.getString(albumCol))
+                    val dur = cursor.getLong(durCol)
+
+                    val meta = MediaStoreMeta(id, title, artist, album, dur, filePath, folder, folderPath, contentUri)
+                    list.add(meta)
+
+                    if (filePath.isNotBlank()) {
+                        byKey["p:${filePath.lowercase(Locale.ROOT)}"] = meta
+                        val rel = filePath
+                            .replace(Regex("^/storage/emulated/\d+/?"), "")
+                            .replace(Regex("^/storage/[^/]+/?"), "")
+                            .trim('/')
+                            .lowercase(Locale.ROOT)
+                        byKey["r:$rel"] = meta
+                    }
+                    if (baseFromFile.isNotBlank()) {
+                        byKey["fn:${folder.lowercase(Locale.ROOT)}||${baseFromFile.lowercase(Locale.ROOT)}"] = meta
+                    }
+                }
+            }
+        }
+        return list to byKey
+    }
+
+    private fun reloadLibraryAsync(notifyOnDone: Boolean = false) {
+        isScanning = true
+        renderAllTabs()
         bgExecutor.execute {
             val loaded = mutableListOf<Track>()
             val seenUris = mutableSetOf<String>()
-            val seenFolderTitleKeys = mutableSetOf<String>()
+            val seenPathKeys = mutableSetOf<String>()
 
-            // 1. Imported folders (SAF)
-            store.getImportedFolders().forEach { folderUriStr ->
-                val tree = DocumentFile.fromTreeUri(this, Uri.parse(folderUriStr)) ?: return@forEach
-                val folderName = tree.name ?: getString(R.string.imported_folder_default)
-                scanDocumentTree(tree, folderName, seenUris, seenFolderTitleKeys, loaded)
+            // Always build MediaStore metadata dictionary first (instant, accurate ID3 tags!)
+            val (msList, msDict) = queryMediaStoreDictionary()
+
+            // 1. Auto-scan tracks (only when autoScanEnabled is ON)
+            if (store.autoScanEnabled) {
+                for (m in msList) {
+                    if (!seenUris.add(m.contentUri)) continue
+                    val pKey = "${m.folderPath.lowercase(Locale.ROOT)}||${m.title.lowercase(Locale.ROOT)}"
+                    if (!seenPathKeys.add(pKey)) continue
+                    val trackId = "ms_${m.id}"
+                    if (!store.hasLyric(trackId) && m.filePath.isNotBlank()) {
+                        val sib = LyricEngine.findSiblingLrcFast(m.filePath, m.title)
+                        if (sib.isNotBlank()) store.saveLyric(trackId, sib)
+                    }
+                    loaded.add(
+                        Track(
+                            id = trackId,
+                            title = m.title,
+                            artist = m.artist,
+                            album = m.album,
+                            folderName = m.folderName,
+                            uriString = m.contentUri,
+                            durationMs = m.durationMs,
+                            filePath = m.filePath,
+                            folderPath = m.folderPath
+                        )
+                    )
+                }
             }
 
-            // 2. Auto-scan pure audio (skip videos, read DATA path for sibling .lrc)
-            if (store.autoScanEnabled) {
-                val projection = arrayOf(
-                    MediaStore.Audio.Media._ID,
-                    MediaStore.Audio.Media.TITLE,
-                    MediaStore.Audio.Media.ARTIST,
-                    MediaStore.Audio.Media.ALBUM,
-                    MediaStore.Audio.Media.DURATION,
-                    MediaStore.Audio.Media.BUCKET_DISPLAY_NAME,
-                    MediaStore.Audio.Media.MIME_TYPE,
-                    MediaStore.Audio.Media.DATA
-                )
-                val selection = "${MediaStore.Audio.Media.IS_MUSIC} != 0"
+            // 2. Manually imported SAF folders (fast DocumentsContract traversal + accurate metadata!)
+            store.getImportedFolders().forEach { folderUriStr ->
                 runCatching {
-                    contentResolver.query(
-                        MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
-                        projection,
-                        selection,
-                        null,
-                        null
-                    )?.use { cursor ->
-                        val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
-                        val titleCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
-                        val artistCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
-                        val albumCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
-                        val durCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
-                        val bucketCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.BUCKET_DISPLAY_NAME)
-                        val mimeCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.MIME_TYPE)
-                        val dataCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATA)
-
-                        while (cursor.moveToNext()) {
-                            val mime = cursor.getString(mimeCol) ?: ""
-                            if (mime.startsWith("video/")) continue
-                            val id = cursor.getLong(idCol)
-                            val contentUri = Uri.withAppendedPath(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id.toString()).toString()
-                            if (!seenUris.add(contentUri)) continue
-                            val title = cursor.getString(titleCol)?.takeIf { it.isNotBlank() } ?: "Unknown"
-                            val folder = cursor.getString(bucketCol)?.takeIf { it.isNotBlank() } ?: getString(R.string.local_music_default)
-                            val dedupKey = "${folder.lowercase(Locale.ROOT)}||${title.lowercase(Locale.ROOT)}"
-                            if (!seenFolderTitleKeys.add(dedupKey)) continue
-                            val filePath = if (dataCol >= 0) (cursor.getString(dataCol) ?: "") else ""
-                            val trackId = "ms_$id"
-                            if (!store.hasLyric(trackId) && filePath.isNotBlank()) {
-                                val sib = LyricEngine.findSiblingLrcFast(filePath, title)
-                                if (sib.isNotBlank()) store.saveLyric(trackId, sib)
-                            }
-                            loaded.add(
-                                Track(
-                                    id = trackId,
-                                    title = title,
-                                    artist = cursor.getString(artistCol)?.takeIf { it.isNotBlank() } ?: "Unknown",
-                                    album = cursor.getString(albumCol)?.takeIf { it.isNotBlank() } ?: folder,
-                                    folderName = folder,
-                                    uriString = contentUri,
-                                    durationMs = cursor.getLong(durCol),
-                                    filePath = filePath
-                                )
-                            )
-                        }
+                    val treeUri = Uri.parse(folderUriStr)
+                    val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                    val rootDisplayPath = extractTreeDisplayPath(treeUri)
+                    val rootFolderName = rootDisplayPath.substringAfterLast('/').ifBlank {
+                        getString(R.string.imported_folder_default)
                     }
+                    scanSafDirectoryFast(
+                        treeUri = treeUri,
+                        parentDocId = rootDocId,
+                        currentPath = rootDisplayPath,
+                        currentFolderName = rootFolderName,
+                        msDict = msDict,
+                        seenUris = seenUris,
+                        seenKeys = seenPathKeys,
+                        out = loaded
+                    )
                 }
             }
 
             runOnUiThread {
+                isScanning = false
                 allTracks.clear()
                 allTracks.addAll(loaded)
-                renderContent()
+                renderAllTabs()
+                if (searchQuery.isNotEmpty()) updateSearchOverlay()
+                if (notifyOnDone) {
+                    Toast.makeText(
+                        this,
+                        getString(R.string.scan_done_count, loaded.size),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
             }
         }
     }
 
-    private fun scanDocumentTree(
-        dir: DocumentFile,
-        folderName: String,
+    private fun scanSafDirectoryFast(
+        treeUri: Uri,
+        parentDocId: String,
+        currentPath: String,
+        currentFolderName: String,
+        msDict: Map<String, MediaStoreMeta>,
         seenUris: MutableSet<String>,
         seenKeys: MutableSet<String>,
         out: MutableList<Track>
     ) {
         val blockedExt = setOf("mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "3gp", "ts", "m4v")
         val audioExt = setOf("mp3", "flac", "wav", "ogg", "m4a", "opus", "ape", "aac", "wma", "amr", "alac", "aiff", "dsf")
-        val children = dir.listFiles()
+
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE
+        )
+
+        val subDirs = mutableListOf<Pair<String, String>>()
+        val audioFiles = mutableListOf<Triple<String, String, Long>>() // docId, name, size
         val lrcMap = mutableMapOf<String, Uri>()
-        for (file in children) {
-            if (file.isFile) {
-                val n = file.name ?: continue
-                if (n.endsWith(".lrc", ignoreCase = true)) {
-                    lrcMap[n.substringBeforeLast('.').lowercase(Locale.ROOT)] = file.uri
-                }
-            }
-        }
-        for (file in children) {
-            if (file.isDirectory) {
-                scanDocumentTree(file, file.name ?: folderName, seenUris, seenKeys, out)
-            } else if (file.isFile) {
-                val name = file.name ?: continue
-                val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
-                if (ext in blockedExt) continue
-                val mime = file.type ?: ""
-                if (!mime.startsWith("audio/") && ext !in audioExt) continue
-                val uriStr = file.uri.toString()
-                if (!seenUris.add(uriStr)) continue
-                val baseName = name.substringBeforeLast('.')
-                val dedupKey = "${folderName.lowercase(Locale.ROOT)}||${baseName.lowercase(Locale.ROOT)}"
-                if (!seenKeys.add(dedupKey)) continue
-                val trackId = "doc_${uriStr.hashCode()}"
-                if (!store.hasLyric(trackId)) {
-                    lrcMap[baseName.lowercase(Locale.ROOT)]?.let { lrcUri ->
-                        val text = LyricEngine.readUriText(this, lrcUri)
-                        if (text.isNotBlank()) store.saveLyric(trackId, text)
+
+        val queried = runCatching {
+            contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                if (idIdx < 0 || nameIdx < 0) return@use false
+
+                while (cursor.moveToNext()) {
+                    val docId = cursor.getString(idIdx) ?: continue
+                    val name = cursor.getString(nameIdx) ?: continue
+                    if (isTrashedOrHidden(name)) continue
+                    val mime = if (mimeIdx >= 0) (cursor.getString(mimeIdx) ?: "") else ""
+                    val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else 0L
+
+                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        subDirs.add(docId to name)
+                    } else if (name.endsWith(".lrc", ignoreCase = true)) {
+                        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                        lrcMap[name.substringBeforeLast('.').lowercase(Locale.ROOT)] = docUri
+                    } else {
+                        val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                        if (ext in blockedExt || mime.startsWith("video/")) continue
+                        if (mime.startsWith("audio/") || ext in audioExt) {
+                            audioFiles.add(Triple(docId, name, size))
+                        }
                     }
                 }
-                out.add(
-                    Track(
-                        id = trackId,
-                        title = baseName,
-                        artist = folderName,
-                        album = folderName,
-                        folderName = folderName,
-                        uriString = uriStr,
-                        durationMs = 0L
-                    )
-                )
+                true
+            } ?: false
+        }.getOrDefault(false)
+
+        if (!queried) return
+
+        for ((docId, name, size) in audioFiles) {
+            val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+            val uriStr = docUri.toString()
+            if (!seenUris.add(uriStr)) continue
+
+            val baseName = name.substringBeforeLast('.')
+            val relFileKey = "$currentPath/$name".trim('/').lowercase(Locale.ROOT)
+            val fnKey = "${currentFolderName.lowercase(Locale.ROOT)}||${baseName.lowercase(Locale.ROOT)}"
+            val msHit = msDict["r:$relFileKey"] ?: msDict["fn:$fnKey"]
+
+            val finalTitle: String
+            val finalArtist: String
+            val finalAlbum: String
+            val finalDur: Long
+            val finalFilePath: String
+
+            if (msHit != null) {
+                finalTitle = msHit.title
+                finalArtist = msHit.artist
+                finalAlbum = msHit.album
+                finalDur = msHit.durationMs
+                finalFilePath = msHit.filePath
+            } else {
+                val cacheKey = "m_${uriStr.hashCode()}_$size"
+                val cached = store.getCachedMeta(cacheKey) ?: AlbumArtLoader.extractMeta(this, uriStr)?.also {
+                    store.saveCachedMeta(cacheKey, it)
+                }
+                finalTitle = cached?.title?.takeIf { it.isNotBlank() } ?: baseName
+                finalArtist = normalizeArtist(cached?.artist)
+                finalAlbum = normalizeAlbum(cached?.album)
+                finalDur = cached?.durationMs ?: 0L
+                finalFilePath = ""
             }
+
+            val dedupKey = "${currentPath.lowercase(Locale.ROOT)}||${finalTitle.lowercase(Locale.ROOT)}"
+            if (!seenKeys.add(dedupKey)) continue
+
+            val trackId = "doc_${uriStr.hashCode()}"
+            if (!store.hasLyric(trackId)) {
+                val lrcUri = lrcMap[baseName.lowercase(Locale.ROOT)]
+                if (lrcUri != null) {
+                    val text = LyricEngine.readUriText(this, lrcUri)
+                    if (text.isNotBlank()) store.saveLyric(trackId, text)
+                } else if (finalFilePath.isNotBlank()) {
+                    val sib = LyricEngine.findSiblingLrcFast(finalFilePath, finalTitle)
+                    if (sib.isNotBlank()) store.saveLyric(trackId, sib)
+                }
+            }
+
+            out.add(
+                Track(
+                    id = trackId,
+                    title = finalTitle,
+                    artist = finalArtist,
+                    album = finalAlbum,
+                    folderName = currentFolderName,
+                    uriString = uriStr,
+                    durationMs = finalDur,
+                    filePath = finalFilePath,
+                    folderPath = currentPath
+                )
+            )
+        }
+
+        for ((subId, subName) in subDirs) {
+            val childPath = if (currentPath.isEmpty()) subName else "$currentPath/$subName"
+            scanSafDirectoryFast(
+                treeUri = treeUri,
+                parentDocId = subId,
+                currentPath = childPath,
+                currentFolderName = subName,
+                msDict = msDict,
+                seenUris = seenUris,
+                seenKeys = seenKeys,
+                out = out
+            )
         }
     }
 
@@ -1923,222 +2452,217 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun renderContent() {
+    private fun updateSearchOverlay() {
         val t = theme()
-        val items = mutableListOf<LibraryItem>()
+        if (searchQuery.isEmpty()) {
+            searchRecycler.visibility = View.GONE
+            viewPager.visibility = View.VISIBLE
+            return
+        }
+        viewPager.visibility = View.GONE
+        searchRecycler.visibility = View.VISIBLE
 
+        val q = searchQuery
         // Strict accurate search: matches ONLY title, artist, album (NEVER folderName!)
-        if (searchQuery.isNotEmpty()) {
-            subBackBar.visibility = View.GONE
-            val q = searchQuery
-            val hits = allTracks.filter {
-                it.title.contains(q, ignoreCase = true) ||
-                    it.artist.contains(q, ignoreCase = true) ||
-                    it.album.contains(q, ignoreCase = true)
-            }.sortedWith(
-                compareByDescending<Track> { it.title.startsWith(q, ignoreCase = true) }
-                    .thenByDescending { it.title.contains(q, ignoreCase = true) }
-                    .thenBy { it.title.lowercase(Locale.ROOT) }
-            )
-            currentRenderedQueue = hits
-            items.add(LibraryItem.Header(getString(R.string.search_results, hits.size)))
-            if (hits.isEmpty()) {
-                items.add(LibraryItem.EmptyHint(getString(R.string.empty_search)))
-            } else {
-                hits.forEachIndexed { idx, tr ->
-                    items.add(
-                        LibraryItem.TrackRow(
-                            track = tr,
-                            queueIndex = idx,
-                            playCount = store.getPlayCount(tr.id),
-                            hasLyric = store.hasLyric(tr.id),
-                            isCurrent = currentTrack?.id == tr.id,
-                            indexLetter = PinyinIndexer.initialLetter(tr.title)
-                        )
-                    )
-                }
-            }
-            libraryAdapter.submit(items, t, store.sizeScaleMode)
-            return
-        }
-
-        // Subgroup detail view
-        if (selectedSubGroup != null) {
-            val subKey = selectedSubGroup!!
-            val groupTracks = when (currentTab) {
-                "FOLDERS" -> allTracks.filter { it.folderName == subKey }
-                "ARTISTS" -> allTracks.filter { it.artist == subKey }
-                "ALBUMS" -> allTracks.filter { it.album == subKey }
-                "PLAYLISTS" -> {
-                    if (selectedSubIsCustomPlaylist) {
-                        val ids = store.getCustomPlaylistTrackIds(subKey)
-                        allTracks.filter { it.id in ids }
-                    } else {
-                        val tag = PlaylistTag.values().firstOrNull { it.key == subKey }
-                        if (tag != null) allTracks.filter { it.id in store.getPlaylistIds(tag) } else emptyList()
-                    }
-                }
-                else -> emptyList()
-            }
-            val labelText = if (currentTab == "PLAYLISTS") {
-                if (selectedSubIsCustomPlaylist) {
-                    val cp = store.getCustomPlaylists().firstOrNull { it.id == subKey }
-                    if (cp != null) "${cp.icon} ${cp.name}" else subKey
-                } else {
-                    val tag = PlaylistTag.values().firstOrNull { it.key == subKey }
-                    if (tag != null) "${tag.icon} ${getString(tag.labelResId)}" else subKey
-                }
-            } else {
-                subKey
-            }
-            subBackBar.visibility = View.VISIBLE
-            subBackTitle.text = "$labelText (${groupTracks.size})"
-
-            val sorted = sortTracks(groupTracks)
-            currentRenderedQueue = sorted
-            if (sorted.isEmpty()) {
-                items.add(LibraryItem.EmptyHint(getString(R.string.empty_list)))
-            } else {
-                sorted.forEachIndexed { idx, tr ->
-                    items.add(
-                        LibraryItem.TrackRow(
-                            track = tr,
-                            queueIndex = idx,
-                            playCount = store.getPlayCount(tr.id),
-                            hasLyric = store.hasLyric(tr.id),
-                            isCurrent = currentTrack?.id == tr.id,
-                            indexLetter = PinyinIndexer.initialLetter(tr.title)
-                        )
-                    )
-                }
-            }
-            libraryAdapter.submit(items, t, store.sizeScaleMode)
-            libraryRecycler.scrollToPosition(0)
-            return
-        }
-
-        subBackBar.visibility = View.GONE
-        when (currentTab) {
-            "FOLDERS" -> {
+        val hits = allTracks.filter {
+            it.title.contains(q, ignoreCase = true) ||
+                it.artist.contains(q, ignoreCase = true) ||
+                it.album.contains(q, ignoreCase = true)
+        }.sortedWith(
+            compareByDescending<Track> { it.title.startsWith(q, ignoreCase = true) }
+                .thenByDescending { it.title.contains(q, ignoreCase = true) }
+                .thenBy { it.title.lowercase(Locale.ROOT) }
+        )
+        searchRenderedQueue = hits
+        val items = mutableListOf<LibraryItem>(LibraryItem.Header(getString(R.string.search_results, hits.size)))
+        if (hits.isEmpty()) {
+            items.add(LibraryItem.EmptyHint(getString(R.string.empty_search)))
+        } else {
+            hits.forEachIndexed { idx, tr ->
                 items.add(
-                    LibraryItem.Header(
-                        title = getString(R.string.internal_storage),
-                        actionText = "+ ${getString(R.string.btn_import_folder)}",
-                        onAction = { pickFolderLauncher.launch(null) }
+                    LibraryItem.TrackRow(
+                        track = tr,
+                        queueIndex = idx,
+                        playCount = store.getPlayCount(tr.id),
+                        hasLyric = store.hasLyric(tr.id),
+                        isCurrent = currentTrack?.id == tr.id,
+                        indexLetter = PinyinIndexer.initialLetter(tr.title)
                     )
                 )
-                if (allTracks.isEmpty()) {
-                    items.add(LibraryItem.EmptyHint(getString(R.string.empty_library)))
-                } else {
-                    val grouped = allTracks.groupBy { it.folderName }.entries.sortedWith(
-                        compareBy<Map.Entry<String, List<Track>>> { PinyinIndexer.initialLetter(it.key) }
-                            .thenBy { it.key.lowercase(Locale.ROOT) }
-                    )
-                    grouped.forEach { (folder, list) ->
-                        items.add(
-                            LibraryItem.FolderCard(
-                                folderName = folder,
-                                count = list.size,
-                                preview1 = list.getOrNull(0)?.title,
-                                preview2 = list.getOrNull(1)?.title,
-                                indexLetter = PinyinIndexer.initialLetter(folder)
-                            )
-                        )
-                    }
-                }
             }
-            "PLAYLISTS" -> {
-                PlaylistTag.values().forEach { tag ->
-                    items.add(
-                        LibraryItem.PlaylistCard(
-                            id = tag.key,
-                            icon = tag.icon,
-                            title = getString(tag.labelResId),
-                            count = store.getPlaylistIds(tag).size,
-                            isCustom = false
-                        )
-                    )
-                }
-                store.getCustomPlaylists().forEach { cp ->
-                    items.add(
-                        LibraryItem.PlaylistCard(
-                            id = cp.id,
-                            icon = cp.icon,
-                            title = cp.name,
-                            count = store.getCustomPlaylistTrackIds(cp.id).size,
-                            isCustom = true
-                        )
-                    )
-                }
+        }
+        searchAdapter.submit(items, t, store.sizeScaleMode)
+    }
+
+    private fun renderAllTabs() {
+        for (i in tabKeys.indices) renderTab(i)
+    }
+
+    private fun renderTab(tabIndex: Int) {
+        val page = pageHolders[tabIndex] ?: return
+        val t = theme()
+        page.subBackBtn.setColorFilter(t.textPrimary)
+        page.subBackTitle.setTextColor(t.textPrimary)
+
+        when (tabIndex) {
+            TAB_SONGS -> renderSongsTab(page, t)
+            TAB_PLAYLISTS -> renderPlaylistsTab(page, t)
+            TAB_FOLDERS -> renderFoldersTab(page, t)
+            TAB_ARTISTS -> renderArtistsTab(page, t)
+            TAB_ALBUMS -> renderAlbumsTab(page, t)
+        }
+    }
+
+    private fun renderSongsTab(page: TabPageHolder, t: ThemePreset) {
+        page.subBackBar.visibility = View.GONE
+        val sorted = sortTracks(allTracks)
+        page.renderedQueue = sorted
+        val items = mutableListOf<LibraryItem>(LibraryItem.Header("${getString(R.string.tab_songs)} (${sorted.size})"))
+        if (sorted.isEmpty()) {
+            items.add(LibraryItem.EmptyHint(getString(if (isScanning) R.string.scanning_folder else R.string.empty_library)))
+        } else {
+            sorted.forEachIndexed { idx, tr ->
                 items.add(
-                    LibraryItem.PlaylistCard(
-                        id = "__CREATE__",
-                        icon = "➕",
-                        title = getString(R.string.create_playlist),
-                        count = 0,
-                        isCustom = false,
-                        isCreateAction = true
+                    LibraryItem.TrackRow(
+                        track = tr,
+                        queueIndex = idx,
+                        playCount = store.getPlayCount(tr.id),
+                        hasLyric = store.hasLyric(tr.id),
+                        isCurrent = currentTrack?.id == tr.id,
+                        indexLetter = PinyinIndexer.initialLetter(tr.title)
                     )
                 )
             }
-            "ARTISTS" -> {
-                val grouped = allTracks.groupBy { it.artist }.entries.sortedWith(
-                    compareBy<Map.Entry<String, List<Track>>> { PinyinIndexer.initialLetter(it.key) }
-                        .thenBy { it.key.lowercase(Locale.ROOT) }
-                )
-                items.add(LibraryItem.Header("${getString(R.string.tab_artists)} (${grouped.size})"))
-                if (grouped.isEmpty()) {
-                    items.add(LibraryItem.EmptyHint(getString(R.string.empty_list)))
-                } else {
-                    grouped.forEach { (name, list) ->
-                        items.add(
-                            LibraryItem.GroupRow(
-                                key = name,
-                                badge = "🎤",
-                                title = name,
-                                subtitle = getString(R.string.tracks_count, list.size),
-                                sampleUri = null,
-                                indexLetter = PinyinIndexer.initialLetter(name)
-                            )
-                        )
-                    }
-                }
+        }
+        page.adapter.submit(items, t, store.sizeScaleMode)
+    }
+
+    private fun tracksForPlaylistId(id: String, isCustom: Boolean): List<Track> {
+        return when {
+            id == SMART_RECENT -> {
+                val order = store.getRecentIds()
+                allTracks.filter { it.id in order }.sortedBy { order.indexOf(it.id) }
             }
-            "ALBUMS" -> {
-                val grouped = allTracks.groupBy { it.album }.entries.sortedWith(
-                    compareBy<Map.Entry<String, List<Track>>> { PinyinIndexer.initialLetter(it.key) }
-                        .thenBy { it.key.lowercase(Locale.ROOT) }
-                )
-                items.add(LibraryItem.Header("${getString(R.string.tab_albums)} (${grouped.size})"))
-                if (grouped.isEmpty()) {
-                    items.add(LibraryItem.EmptyHint(getString(R.string.empty_list)))
-                } else {
-                    grouped.forEach { (name, list) ->
-                        items.add(
-                            LibraryItem.GroupRow(
-                                key = name,
-                                badge = "💿",
-                                title = name,
-                                subtitle = getString(R.string.tracks_count, list.size),
-                                sampleUri = list.firstOrNull()?.uriString,
-                                indexLetter = PinyinIndexer.initialLetter(name)
-                            )
-                        )
-                    }
-                }
+            id == SMART_MOST -> allTracks.filter { store.getPlayCount(it.id) > 0 }
+                .sortedByDescending { store.getPlayCount(it.id) }
+            id == SMART_LYRIC -> sortTracks(allTracks.filter { store.hasLyric(it.id) })
+            isCustom -> {
+                val ids = store.getCustomPlaylistTrackIds(id)
+                sortTracks(allTracks.filter { it.id in ids })
             }
             else -> {
-                val tracks = when (currentTab) {
-                    "RECENT" -> {
-                        val order = store.getRecentIds()
-                        allTracks.filter { it.id in order }.sortedBy { order.indexOf(it.id) }
-                    }
-                    "MOST" -> allTracks.sortedByDescending { store.getPlayCount(it.id) }
-                    "HAS_LYRIC" -> sortTracks(allTracks.filter { store.hasLyric(it.id) })
-                    else -> sortTracks(allTracks)
+                val tag = PlaylistTag.values().firstOrNull { it.key == id }
+                if (tag != null) sortTracks(allTracks.filter { it.id in store.getPlaylistIds(tag) }) else emptyList()
+            }
+        }
+    }
+
+    private fun renderPlaylistsTab(page: TabPageHolder, t: ThemePreset) {
+        val selId = selectedPlaylistId
+        if (selId != null) {
+            val tracks = tracksForPlaylistId(selId, selectedPlaylistIsCustom)
+            val title = when {
+                selId == SMART_RECENT -> "🕒 ${getString(R.string.tab_recent)}"
+                selId == SMART_MOST -> "🔥 ${getString(R.string.tab_most)}"
+                selId == SMART_LYRIC -> "💬 ${getString(R.string.tab_has_lyric)}"
+                selectedPlaylistIsCustom -> {
+                    val cp = store.getCustomPlaylists().firstOrNull { it.id == selId }
+                    if (cp != null) "${cp.icon} ${cp.name}" else selId
                 }
-                currentRenderedQueue = tracks
-                items.add(LibraryItem.Header("${tabLabelOf(currentTab)} (${tracks.size})"))
+                else -> {
+                    val tag = PlaylistTag.values().firstOrNull { it.key == selId }
+                    if (tag != null) "${tag.icon} ${getString(tag.labelResId)}" else selId
+                }
+            }
+            page.subBackBar.visibility = View.VISIBLE
+            page.subBackTitle.text = "$title (${tracks.size})"
+            page.renderedQueue = tracks
+            val items = mutableListOf<LibraryItem>()
+            if (tracks.isEmpty()) {
+                items.add(LibraryItem.EmptyHint(getString(R.string.empty_list)))
+            } else {
+                tracks.forEachIndexed { idx, tr ->
+                    items.add(
+                        LibraryItem.TrackRow(
+                            track = tr,
+                            queueIndex = idx,
+                            playCount = store.getPlayCount(tr.id),
+                            hasLyric = store.hasLyric(tr.id),
+                            isCurrent = currentTrack?.id == tr.id,
+                            indexLetter = PinyinIndexer.initialLetter(tr.title)
+                        )
+                    )
+                }
+            }
+            page.adapter.submit(items, t, store.sizeScaleMode)
+            return
+        }
+
+        page.subBackBar.visibility = View.GONE
+        val items = mutableListOf<LibraryItem>()
+
+        fun makeCard(id: String, icon: String, title: String, list: List<Track>, isCustom: Boolean, isSmart: Boolean): LibraryItem.PlaylistCard {
+            return LibraryItem.PlaylistCard(
+                id = id,
+                icon = icon,
+                title = title,
+                count = list.size,
+                preview1 = list.getOrNull(0)?.title,
+                preview2 = list.getOrNull(1)?.title,
+                sampleUris = list.take(4).map { it.uriString },
+                isCustom = isCustom,
+                isSmart = isSmart
+            )
+        }
+
+        // Top 4 core cards matching Lark style: 我喜欢, 最近播放, 最多播放, 含有歌词
+        val likeTag = PlaylistTag.LIKE
+        items.add(makeCard(likeTag.key, likeTag.icon, getString(likeTag.labelResId), tracksForPlaylistId(likeTag.key, false), false, false))
+        items.add(makeCard(SMART_RECENT, "🕒", getString(R.string.tab_recent), tracksForPlaylistId(SMART_RECENT, false), false, true))
+        items.add(makeCard(SMART_MOST, "🔥", getString(R.string.tab_most), tracksForPlaylistId(SMART_MOST, false), false, true))
+        items.add(makeCard(SMART_LYRIC, "💬", getString(R.string.tab_has_lyric), tracksForPlaylistId(SMART_LYRIC, false), false, true))
+
+        // Other built-in mood playlists
+        listOf(PlaylistTag.STAR, PlaylistTag.NIGHT, PlaylistTag.PIANO, PlaylistTag.JOY).forEach { tag ->
+            items.add(makeCard(tag.key, tag.icon, getString(tag.labelResId), tracksForPlaylistId(tag.key, false), false, false))
+        }
+
+        // Custom user playlists
+        store.getCustomPlaylists().forEach { cp ->
+            items.add(makeCard(cp.id, cp.icon, cp.name, tracksForPlaylistId(cp.id, true), true, false))
+        }
+
+        // Create new playlist card
+        items.add(
+            LibraryItem.PlaylistCard(
+                id = "__CREATE__",
+                icon = "➕",
+                title = getString(R.string.create_playlist),
+                count = 0,
+                preview1 = null,
+                preview2 = null,
+                sampleUris = emptyList(),
+                isCustom = false,
+                isCreateAction = true
+            )
+        )
+
+        page.adapter.submit(items, t, store.sizeScaleMode)
+    }
+
+    private fun renderFoldersTab(page: TabPageHolder, t: ThemePreset) {
+        val isTreeMode = store.folderViewMode == 0
+        val toggleLabel = getString(if (isTreeMode) R.string.toggle_tree_label else R.string.toggle_flat_label)
+        val curPath = selectedFolderPath
+
+        if (!isTreeMode) {
+            // Mode 2: Flat leaf folders directly showing song-containing folders
+            if (!curPath.isNullOrEmpty()) {
+                val tracks = sortTracks(allTracks.filter { it.folderPath == curPath || it.folderName == curPath })
+                page.subBackBar.visibility = View.VISIBLE
+                page.subBackTitle.text = "${curPath.substringAfterLast('/')} (${tracks.size})"
+                page.renderedQueue = tracks
+                val items = mutableListOf<LibraryItem>()
                 if (tracks.isEmpty()) {
                     items.add(LibraryItem.EmptyHint(getString(R.string.empty_list)))
                 } else {
@@ -2155,10 +2679,248 @@ class MainActivity : AppCompatActivity() {
                         )
                     }
                 }
+                page.adapter.submit(items, t, store.sizeScaleMode)
+                return
+            }
+
+            page.subBackBar.visibility = View.GONE
+            val items = mutableListOf<LibraryItem>(
+                LibraryItem.Header(
+                    title = getString(R.string.internal_storage),
+                    secondaryActionText = toggleLabel,
+                    onSecondaryAction = { toggleFolderViewMode() },
+                    actionText = "+ ${getString(R.string.btn_import_folder)}",
+                    onAction = { pickFolderLauncher.launch(null) }
+                )
+            )
+            if (allTracks.isEmpty()) {
+                items.add(LibraryItem.EmptyHint(getString(if (isScanning) R.string.scanning_folder else R.string.empty_library)))
+            } else {
+                val grouped = allTracks.groupBy { it.folderPath.ifBlank { it.folderName } }.entries.sortedWith(
+                    compareBy<Map.Entry<String, List<Track>>> { PinyinIndexer.initialLetter(it.key.substringAfterLast('/')) }
+                        .thenBy { it.key.substringAfterLast('/').lowercase(Locale.ROOT) }
+                )
+                grouped.forEach { (fullPath, list) ->
+                    val leafName = fullPath.substringAfterLast('/')
+                    items.add(
+                        LibraryItem.FolderCard(
+                            key = fullPath,
+                            displayName = leafName,
+                            isTreeNode = false,
+                            count = list.size,
+                            preview1 = list.getOrNull(0)?.let { "♪ ${it.title}" },
+                            preview2 = list.getOrNull(1)?.let { "♪ ${it.title}" },
+                            indexLetter = PinyinIndexer.initialLetter(leafName)
+                        )
+                    )
+                }
+            }
+            page.adapter.submit(items, t, store.sizeScaleMode)
+            return
+        }
+
+        // Mode 1: Hierarchy / Root-Path-Only Tree Mode (总路径文件夹模式)
+        val prefix = curPath?.trim('/').orEmpty()
+        val items = mutableListOf<LibraryItem>()
+
+        if (prefix.isEmpty()) {
+            page.subBackBar.visibility = View.GONE
+            items.add(
+                LibraryItem.Header(
+                    title = getString(R.string.internal_storage),
+                    secondaryActionText = toggleLabel,
+                    onSecondaryAction = { toggleFolderViewMode() },
+                    actionText = "+ ${getString(R.string.btn_import_folder)}",
+                    onAction = { pickFolderLauncher.launch(null) }
+                )
+            )
+        } else {
+            page.subBackBar.visibility = View.VISIBLE
+            page.subBackTitle.text = prefix.replace("/", " / ")
+        }
+
+        if (allTracks.isEmpty()) {
+            items.add(LibraryItem.EmptyHint(getString(if (isScanning) R.string.scanning_folder else R.string.empty_library)))
+            page.adapter.submit(items, t, store.sizeScaleMode)
+            return
+        }
+
+        val childFoldersMap = linkedMapOf<String, MutableList<Track>>() // childFullPath -> tracks under it
+        val directTracks = mutableListOf<Track>()
+
+        for (tr in allTracks) {
+            val fp = tr.folderPath.ifBlank { tr.folderName }.trim('/')
+            if (prefix.isEmpty()) {
+                val rootSeg = fp.substringBefore('/')
+                childFoldersMap.getOrPut(rootSeg) { mutableListOf() }.add(tr)
+            } else if (fp == prefix) {
+                directTracks.add(tr)
+            } else if (fp.startsWith("$prefix/")) {
+                val rest = fp.removePrefix("$prefix/")
+                val nextSeg = rest.substringBefore('/')
+                val childPath = "$prefix/$nextSeg"
+                childFoldersMap.getOrPut(childPath) { mutableListOf() }.add(tr)
             }
         }
 
-        libraryAdapter.submit(items, t, store.sizeScaleMode)
+        val sortedChildFolders = childFoldersMap.entries.sortedWith(
+            compareBy<Map.Entry<String, MutableList<Track>>> { PinyinIndexer.initialLetter(it.key.substringAfterLast('/')) }
+                .thenBy { it.key.substringAfterLast('/').lowercase(Locale.ROOT) }
+        )
+
+        sortedChildFolders.forEach { (childFullPath, subtreeTracks) ->
+            val displayName = childFullPath.substringAfterLast('/')
+            val subNames = subtreeTracks.mapNotNull { tr ->
+                val fp = tr.folderPath.trim('/')
+                if (fp.startsWith("$childFullPath/")) fp.removePrefix("$childFullPath/").substringBefore('/') else null
+            }.distinct().sorted()
+            val p1 = if (subNames.isNotEmpty()) "📁 ${subNames[0]}" else subtreeTracks.getOrNull(0)?.let { "♪ ${it.title}" }
+            val p2 = when {
+                subNames.size >= 2 -> "📁 ${subNames[1]}"
+                subNames.size == 1 -> getString(R.string.tracks_count, subtreeTracks.size)
+                else -> subtreeTracks.getOrNull(1)?.let { "♪ ${it.title}" }
+            }
+            items.add(
+                LibraryItem.FolderCard(
+                    key = childFullPath,
+                    displayName = displayName,
+                    isTreeNode = true,
+                    count = subtreeTracks.size,
+                    preview1 = p1,
+                    preview2 = p2,
+                    indexLetter = PinyinIndexer.initialLetter(displayName)
+                )
+            )
+        }
+
+        val sortedDirect = sortTracks(directTracks)
+        page.renderedQueue = sortedDirect
+        sortedDirect.forEachIndexed { idx, tr ->
+            items.add(
+                LibraryItem.TrackRow(
+                    track = tr,
+                    queueIndex = idx,
+                    playCount = store.getPlayCount(tr.id),
+                    hasLyric = store.hasLyric(tr.id),
+                    isCurrent = currentTrack?.id == tr.id,
+                    indexLetter = PinyinIndexer.initialLetter(tr.title)
+                )
+            )
+        }
+
+        if (sortedChildFolders.isEmpty() && sortedDirect.isEmpty()) {
+            items.add(LibraryItem.EmptyHint(getString(R.string.empty_list)))
+        }
+        page.adapter.submit(items, t, store.sizeScaleMode)
+    }
+
+    private fun renderArtistsTab(page: TabPageHolder, t: ThemePreset) {
+        val sel = selectedArtist
+        if (sel != null) {
+            val tracks = sortTracks(allTracks.filter { it.artist == sel })
+            page.subBackBar.visibility = View.VISIBLE
+            page.subBackTitle.text = "$sel (${tracks.size})"
+            page.renderedQueue = tracks
+            val items = mutableListOf<LibraryItem>()
+            if (tracks.isEmpty()) {
+                items.add(LibraryItem.EmptyHint(getString(R.string.empty_list)))
+            } else {
+                tracks.forEachIndexed { idx, tr ->
+                    items.add(
+                        LibraryItem.TrackRow(
+                            track = tr,
+                            queueIndex = idx,
+                            playCount = store.getPlayCount(tr.id),
+                            hasLyric = store.hasLyric(tr.id),
+                            isCurrent = currentTrack?.id == tr.id,
+                            indexLetter = PinyinIndexer.initialLetter(tr.title)
+                        )
+                    )
+                }
+            }
+            page.adapter.submit(items, t, store.sizeScaleMode)
+            return
+        }
+
+        page.subBackBar.visibility = View.GONE
+        val grouped = allTracks.groupBy { it.artist }.entries.sortedWith(
+            compareByDescending<Map.Entry<String, List<Track>>> { it.value.size }
+                .thenBy { PinyinIndexer.initialLetter(it.key) }
+                .thenBy { it.key.lowercase(Locale.ROOT) }
+        )
+        val items = mutableListOf<LibraryItem>()
+        if (grouped.isEmpty()) {
+            items.add(LibraryItem.EmptyHint(getString(if (isScanning) R.string.scanning_folder else R.string.empty_list)))
+        } else {
+            grouped.forEach { (artistName, list) ->
+                items.add(
+                    LibraryItem.ArtistCard(
+                        artistName = artistName,
+                        count = list.size,
+                        preview1 = list.getOrNull(0)?.title,
+                        preview2 = list.getOrNull(1)?.title,
+                        sampleUris = list.take(4).map { it.uriString },
+                        indexLetter = PinyinIndexer.initialLetter(artistName)
+                    )
+                )
+            }
+        }
+        page.adapter.submit(items, t, store.sizeScaleMode)
+    }
+
+    private fun renderAlbumsTab(page: TabPageHolder, t: ThemePreset) {
+        val sel = selectedAlbum
+        if (sel != null) {
+            val tracks = sortTracks(allTracks.filter { it.album == sel })
+            page.subBackBar.visibility = View.VISIBLE
+            page.subBackTitle.text = "$sel (${tracks.size})"
+            page.renderedQueue = tracks
+            val items = mutableListOf<LibraryItem>()
+            if (tracks.isEmpty()) {
+                items.add(LibraryItem.EmptyHint(getString(R.string.empty_list)))
+            } else {
+                tracks.forEachIndexed { idx, tr ->
+                    items.add(
+                        LibraryItem.TrackRow(
+                            track = tr,
+                            queueIndex = idx,
+                            playCount = store.getPlayCount(tr.id),
+                            hasLyric = store.hasLyric(tr.id),
+                            isCurrent = currentTrack?.id == tr.id,
+                            indexLetter = PinyinIndexer.initialLetter(tr.title)
+                        )
+                    )
+                }
+            }
+            page.adapter.submit(items, t, store.sizeScaleMode)
+            return
+        }
+
+        page.subBackBar.visibility = View.GONE
+        val grouped = allTracks.groupBy { it.album }.entries.sortedWith(
+            compareByDescending<Map.Entry<String, List<Track>>> { it.value.size }
+                .thenBy { PinyinIndexer.initialLetter(it.key) }
+                .thenBy { it.key.lowercase(Locale.ROOT) }
+        )
+        val items = mutableListOf<LibraryItem>()
+        if (grouped.isEmpty()) {
+            items.add(LibraryItem.EmptyHint(getString(if (isScanning) R.string.scanning_folder else R.string.empty_list)))
+        } else {
+            grouped.forEachIndexed { idx, (albumName, list) ->
+                items.add(
+                    LibraryItem.AlbumCard(
+                        albumName = albumName,
+                        count = list.size,
+                        preview1 = list.getOrNull(0)?.title,
+                        preview2 = list.getOrNull(1)?.title,
+                        sampleUris = list.take(4).map { it.uriString },
+                        colorSeed = idx,
+                        indexLetter = PinyinIndexer.initialLetter(albumName)
+                    )
+                )
+            }
+        }
+        page.adapter.submit(items, t, store.sizeScaleMode)
     }
 
     private fun showCreateOrEditPlaylistDialog(existing: CustomPlaylist?) {
@@ -2207,7 +2969,7 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     store.renameCustomPlaylist(existing.id, name, chosenIcon)
                 }
-                renderContent()
+                renderTab(TAB_PLAYLISTS)
             }
             .setNegativeButton(getString(R.string.cancel), null)
             .show()
@@ -2222,7 +2984,7 @@ class MainActivity : AppCompatActivity() {
                     showCreateOrEditPlaylistDialog(cp)
                 } else {
                     store.deleteCustomPlaylist(cp.id)
-                    renderContent()
+                    renderTab(TAB_PLAYLISTS)
                 }
             }
             .show()
@@ -2255,7 +3017,7 @@ class MainActivity : AppCompatActivity() {
                         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                         refreshMoodButtonsUi()
                         musicService?.refreshNotification()
-                        renderContent()
+                        renderTab(TAB_PLAYLISTS)
                     }
                     which < builtIns.size + customs.size -> {
                         val cp = customs[which - builtIns.size]
@@ -2263,11 +3025,9 @@ class MainActivity : AppCompatActivity() {
                         val msg = if (added) getString(R.string.added_to, cp.icon, cp.name)
                         else getString(R.string.removed_from, cp.icon, cp.name)
                         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-                        renderContent()
+                        renderTab(TAB_PLAYLISTS)
                     }
-                    which == builtIns.size + customs.size -> {
-                        showLyricEditorDialog(track)
-                    }
+                    which == builtIns.size + customs.size -> openLyricEditor(track)
                     else -> {
                         lyricImportTargetTrack = track
                         importLrcLauncher.launch(arrayOf("*/*"))
@@ -2291,7 +3051,7 @@ class MainActivity : AppCompatActivity() {
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> if (track != null) showTrackQuickTagDialog(track) else Toast.makeText(this, getString(R.string.play_first_hint), Toast.LENGTH_SHORT).show()
-                    1 -> if (track != null) showLyricEditorDialog(track) else Toast.makeText(this, getString(R.string.play_first_hint), Toast.LENGTH_SHORT).show()
+                    1 -> if (track != null) openLyricEditor(track) else Toast.makeText(this, getString(R.string.play_first_hint), Toast.LENGTH_SHORT).show()
                     2 -> if (track != null) {
                         lyricImportTargetTrack = track
                         importLrcLauncher.launch(arrayOf("*/*"))
@@ -2338,32 +3098,6 @@ class MainActivity : AppCompatActivity() {
                 action = LyricOverlayService.ACTION_TOGGLE
             })
         }
-    }
-
-    private fun showLyricEditorDialog(track: Track) {
-        val editor = EditText(this).apply {
-            setText(store.getLyric(track.id))
-            hint = "[00:00.00] LRC..."
-            minLines = 8
-        }
-        AlertDialog.Builder(this)
-            .setTitle("${getString(R.string.btn_lyric)} - ${track.title}")
-            .setView(editor)
-            .setPositiveButton(getString(R.string.save)) { _, _ ->
-                val raw = editor.text.toString()
-                store.saveLyric(track.id, raw)
-                if (currentTrack?.id == track.id) {
-                    applyLyricsToUi(raw)
-                }
-                renderContent()
-                Toast.makeText(this, getString(R.string.saved), Toast.LENGTH_SHORT).show()
-            }
-            .setNeutralButton(getString(R.string.import_lrc_btn)) { _, _ ->
-                lyricImportTargetTrack = track
-                importLrcLauncher.launch(arrayOf("*/*"))
-            }
-            .setNegativeButton(getString(R.string.cancel), null)
-            .show()
     }
 
     private fun showEqualizerDialog() {
@@ -2425,7 +3159,7 @@ class MainActivity : AppCompatActivity() {
             .setTitle(getString(R.string.btn_sort))
             .setItems(modes.map { getString(it.labelResId) }.toTypedArray()) { _, which ->
                 currentSort = modes[which]
-                renderContent()
+                renderAllTabs()
             }
             .show()
     }
@@ -2549,7 +3283,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        handler.removeCallbacks(tickRunnable)
+        handler.removeCallbacks(fastSyncRunnable)
+        handler.removeCallbacks(statsTickRunnable)
         sleepRunnable?.let { handler.removeCallbacks(it) }
         if (serviceBound) {
             unbindService(serviceConnection)

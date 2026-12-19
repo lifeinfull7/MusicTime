@@ -27,9 +27,9 @@
     <string name="tab_folders">資料夾</string>
     <string name="tab_artists">演出者</string>
     <string name="tab_albums">專輯</string>
-    <string name="tab_recent">最近</string>
-    <string name="tab_most">最多</string>
-    <string name="tab_has_lyric">有詞</string>
+    <string name="tab_recent">最近播放</string>
+    <string name="tab_most">最多播放</string>
+    <string name="tab_has_lyric">含有歌詞</string>
     <string name="internal_storage">內部儲存</string>
     <string name="tracks_count">%1$d 首</string>
     <string name="pl_like">我喜歡</string>
@@ -107,4 +107,14 @@
     <string name="qs_tile_sub">將「音樂時光」啟動按鈕新增至下拉快捷面板</string>
     <string name="language_sub">支援 10 國語言即時切換</string>
     <string name="backup_sub">匯出或還原歌單、自訂歌單、統計與歌詞</string>
+    <string name="unknown_artist">未知演出者</string>
+    <string name="unknown_album">未知專輯</string>
+    <string name="scanning_folder">正在掃描目錄音訊...</string>
+    <string name="scan_done_count">已載入 %1$d 首音訊</string>
+    <string name="manage_folders">管理已匯入目錄</string>
+    <string name="folder_view_mode_label">資料夾顯示模式</string>
+    <string name="folder_mode_tree">僅顯示總路徑資料夾（層級瀏覽）</string>
+    <string name="folder_mode_flat">顯示歌曲所在目錄（平鋪瀏覽）</string>
+    <string name="toggle_tree_label">總路徑 ⇄</string>
+    <string name="toggle_flat_label">歌曲目錄 ⇄</string>
 </resources>

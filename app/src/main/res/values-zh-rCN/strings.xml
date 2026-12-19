@@ -27,9 +27,9 @@
     <string name="tab_folders">文件夹</string>
     <string name="tab_artists">艺术家</string>
     <string name="tab_albums">专辑</string>
-    <string name="tab_recent">最近</string>
-    <string name="tab_most">最多</string>
-    <string name="tab_has_lyric">有词</string>
+    <string name="tab_recent">最近播放</string>
+    <string name="tab_most">最多播放</string>
+    <string name="tab_has_lyric">含有歌词</string>
     <string name="internal_storage">内部存储</string>
     <string name="tracks_count">%1$d 首</string>
     <string name="pl_like">我喜欢</string>
@@ -107,4 +107,14 @@
     <string name="qs_tile_sub">将「音乐时光」启动按钮添加到下拉快捷面板</string>
     <string name="language_sub">支持 10 国语言即时切换</string>
     <string name="backup_sub">导出或恢复歌单、自定义歌单、统计与歌词</string>
+    <string name="unknown_artist">未知艺术家</string>
+    <string name="unknown_album">未知专辑</string>
+    <string name="scanning_folder">正在扫描目录音频...</string>
+    <string name="scan_done_count">已加载 %1$d 首音频</string>
+    <string name="manage_folders">管理已导入目录</string>
+    <string name="folder_view_mode_label">文件夹显示模式</string>
+    <string name="folder_mode_tree">仅显示总路径文件夹（层级浏览）</string>
+    <string name="folder_mode_flat">显示歌曲所在目录（平铺浏览）</string>
+    <string name="toggle_tree_label">总路径 ⇄</string>
+    <string name="toggle_flat_label">歌曲目录 ⇄</string>
 </resources>

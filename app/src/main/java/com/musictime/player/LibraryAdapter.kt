@@ -2,6 +2,7 @@ package com.musictime.player
 
 import android.content.Context
 import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
@@ -9,22 +10,29 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.recyclerview.widget.RecyclerView
+import kotlin.math.abs
 
 sealed class LibraryItem {
     open val indexLetter: String = "#"
 
     data class Header(
         val title: String,
+        val secondaryActionText: String? = null,
+        val onSecondaryAction: (() -> Unit)? = null,
         val actionText: String? = null,
         val onAction: (() -> Unit)? = null
     ) : LibraryItem()
 
     data class FolderCard(
-        val folderName: String,
+        val key: String,
+        val displayName: String,
+        val isTreeNode: Boolean,
         val count: Int,
         val preview1: String?,
         val preview2: String?,
@@ -36,16 +44,30 @@ sealed class LibraryItem {
         val icon: String,
         val title: String,
         val count: Int,
+        val preview1: String?,
+        val preview2: String?,
+        val sampleUris: List<String>,
         val isCustom: Boolean,
+        val isSmart: Boolean = false,
         val isCreateAction: Boolean = false
     ) : LibraryItem()
 
-    data class GroupRow(
-        val key: String,
-        val badge: String,
-        val title: String,
-        val subtitle: String,
-        val sampleUri: String?,
+    data class ArtistCard(
+        val artistName: String,
+        val count: Int,
+        val preview1: String?,
+        val preview2: String?,
+        val sampleUris: List<String>,
+        override val indexLetter: String
+    ) : LibraryItem()
+
+    data class AlbumCard(
+        val albumName: String,
+        val count: Int,
+        val preview1: String?,
+        val preview2: String?,
+        val sampleUris: List<String>,
+        val colorSeed: Int,
         override val indexLetter: String
     ) : LibraryItem()
 
@@ -63,10 +85,11 @@ sealed class LibraryItem {
 
 class LibraryAdapter(
     private val context: Context,
-    private val onFolderClick: (String) -> Unit,
+    private val onFolderClick: (LibraryItem.FolderCard) -> Unit,
     private val onPlaylistClick: (LibraryItem.PlaylistCard) -> Unit,
     private val onPlaylistMenuClick: (LibraryItem.PlaylistCard) -> Unit,
-    private val onGroupClick: (String) -> Unit,
+    private val onArtistClick: (String) -> Unit,
+    private val onAlbumClick: (String) -> Unit,
     private val onTrackClick: (Track, Int) -> Unit,
     private val onTrackMenuClick: (Track) -> Unit
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
@@ -75,9 +98,10 @@ class LibraryAdapter(
         const val TYPE_HEADER = 0
         const val TYPE_FOLDER = 1
         const val TYPE_PLAYLIST = 2
-        const val TYPE_GROUP = 3
-        const val TYPE_TRACK = 4
-        const val TYPE_EMPTY = 5
+        const val TYPE_ARTIST = 3
+        const val TYPE_ALBUM = 4
+        const val TYPE_TRACK = 5
+        const val TYPE_EMPTY = 6
     }
 
     private var items: List<LibraryItem> = emptyList()
@@ -91,7 +115,15 @@ class LibraryAdapter(
         notifyDataSetChanged()
     }
 
-    fun getItem(position: Int): LibraryItem? = items.getOrNull(position)
+    fun isTwoColumnItem(position: Int): Boolean {
+        return when (items.getOrNull(position)) {
+            is LibraryItem.FolderCard,
+            is LibraryItem.PlaylistCard,
+            is LibraryItem.ArtistCard,
+            is LibraryItem.AlbumCard -> true
+            else -> false
+        }
+    }
 
     fun findPositionForLetter(letter: String): Int {
         for (i in items.indices) {
@@ -99,7 +131,6 @@ class LibraryAdapter(
             if (item is LibraryItem.Header || item is LibraryItem.EmptyHint) continue
             if (item.indexLetter == letter) return i
         }
-        // Fallback: find nearest letter after target
         val targetIdx = PinyinIndexer.LETTERS.indexOf(letter)
         if (targetIdx >= 0) {
             for (i in items.indices) {
@@ -118,7 +149,8 @@ class LibraryAdapter(
         is LibraryItem.Header -> TYPE_HEADER
         is LibraryItem.FolderCard -> TYPE_FOLDER
         is LibraryItem.PlaylistCard -> TYPE_PLAYLIST
-        is LibraryItem.GroupRow -> TYPE_GROUP
+        is LibraryItem.ArtistCard -> TYPE_ARTIST
+        is LibraryItem.AlbumCard -> TYPE_ALBUM
         is LibraryItem.TrackRow -> TYPE_TRACK
         is LibraryItem.EmptyHint -> TYPE_EMPTY
     }
@@ -141,12 +173,27 @@ class LibraryAdapter(
         }
     }
 
+    private val circleOutline = object : ViewOutlineProvider() {
+        override fun getOutline(view: View, outline: Outline) {
+            outline.setOval(0, 0, view.width, view.height)
+        }
+    }
+
+    private fun roundedOutline(radiusDp: Int): ViewOutlineProvider {
+        val r = dp(radiusDp).toFloat()
+        return object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                outline.setRoundRect(0, 0, view.width, view.height, r)
+            }
+        }
+    }
+
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
         return when (viewType) {
             TYPE_HEADER -> HeaderVH(LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(4), dp(6), dp(4), dp(10))
+                setPadding(dp(4), dp(6), dp(4), dp(8))
                 layoutParams = RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             })
             TYPE_FOLDER -> FolderVH(LinearLayout(context).apply {
@@ -158,17 +205,21 @@ class LibraryAdapter(
             })
             TYPE_PLAYLIST -> PlaylistVH(LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(16), dp(16), dp(14), dp(16))
                 layoutParams = RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     setMargins(dp(5), dp(5), dp(5), dp(5))
                 }
             })
-            TYPE_GROUP -> GroupVH(LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(12), dp(10), dp(12), dp(10))
+            TYPE_ARTIST -> ArtistVH(LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(12), dp(14), dp(12), dp(14))
                 layoutParams = RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    setMargins(dp(2), dp(4), dp(2), dp(4))
+                    setMargins(dp(5), dp(5), dp(5), dp(5))
+                }
+            })
+            TYPE_ALBUM -> AlbumVH(LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    setMargins(dp(5), dp(5), dp(5), dp(5))
                 }
             })
             TYPE_TRACK -> TrackVH(LinearLayout(context).apply {
@@ -194,7 +245,8 @@ class LibraryAdapter(
             is LibraryItem.Header -> (holder as HeaderVH).bind(item, t)
             is LibraryItem.FolderCard -> (holder as FolderVH).bind(item, t, cardBg)
             is LibraryItem.PlaylistCard -> (holder as PlaylistVH).bind(item, t, cardBg)
-            is LibraryItem.GroupRow -> (holder as GroupVH).bind(item, t, cardBg)
+            is LibraryItem.ArtistCard -> (holder as ArtistVH).bind(item, t, cardBg)
+            is LibraryItem.AlbumCard -> (holder as AlbumVH).bind(item, t, cardBg)
             is LibraryItem.TrackRow -> (holder as TrackVH).bind(item, t, cardBg)
             is LibraryItem.EmptyHint -> (holder as EmptyVH).bind(item, t)
         }
@@ -203,25 +255,47 @@ class LibraryAdapter(
     inner class HeaderVH(val root: LinearLayout) : RecyclerView.ViewHolder(root) {
         private val titleTv = TextView(context).apply {
             typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        private val secondaryTv = TextView(context).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(6)
+            }
         }
         private val actionTv = TextView(context).apply {
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(12), dp(5), dp(12), dp(5))
+            setPadding(dp(10), dp(5), dp(10), dp(5))
         }
         init {
             root.addView(titleTv)
+            root.addView(secondaryTv)
             root.addView(actionTv)
         }
         fun bind(item: LibraryItem.Header, t: ThemePreset) {
             titleTv.text = item.title
             titleTv.setTextColor(t.textSecondary)
-            titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(14.5f))
+            titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(14f))
+
+            if (item.secondaryActionText != null && item.onSecondaryAction != null) {
+                secondaryTv.visibility = View.VISIBLE
+                secondaryTv.text = item.secondaryActionText
+                secondaryTv.setTextColor(t.textPrimary)
+                secondaryTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(12f))
+                secondaryTv.background = roundedBg(if (t.isDark) 0x33FFFFFF else 0xFFFFFFFF.toInt(), 16)
+                secondaryTv.setOnClickListener { item.onSecondaryAction.invoke() }
+            } else {
+                secondaryTv.visibility = View.GONE
+            }
+
             if (item.actionText != null && item.onAction != null) {
                 actionTv.visibility = View.VISIBLE
                 actionTv.text = item.actionText
                 actionTv.setTextColor(t.accent)
-                actionTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(12.5f))
+                actionTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(12f))
                 actionTv.background = roundedBg(if (t.isDark) 0x22FFFFFF else 0xFFFFFFFF.toInt(), 16)
                 actionTv.setOnClickListener { item.onAction.invoke() }
             } else {
@@ -262,161 +336,320 @@ class LibraryAdapter(
             root.background = roundedBg(cardBg, 18)
             root.elevation = dp(1).toFloat()
             icon.setColorFilter(t.accent)
-            nameTv.text = item.folderName
+            nameTv.text = item.displayName
             nameTv.setTextColor(t.textPrimary)
             nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(14.5f))
             if (item.preview1 != null) {
                 prev1.visibility = View.VISIBLE
-                prev1.text = "♪ ${item.preview1}"
+                prev1.text = item.preview1
                 prev1.setTextColor(t.textSecondary)
                 prev1.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(11.5f))
             } else {
-                prev1.visibility = View.GONE
+                prev1.visibility = View.VISIBLE
+                prev1.text = context.getString(R.string.tracks_count, item.count)
+                prev1.setTextColor(t.textSecondary)
+                prev1.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(11.5f))
             }
             if (item.preview2 != null) {
                 prev2.visibility = View.VISIBLE
-                prev2.text = "♪ ${item.preview2}"
+                prev2.text = item.preview2
                 prev2.setTextColor(t.textSecondary)
                 prev2.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(11.5f))
             } else {
                 prev2.visibility = View.INVISIBLE
                 prev2.text = " "
             }
-            root.setOnClickListener { onFolderClick(item.folderName) }
+            root.setOnClickListener { onFolderClick(item) }
         }
     }
 
+    // Lark-style 2-column Playlist card with rounded square cover + icon + title + 2 previews
     inner class PlaylistVH(val root: LinearLayout) : RecyclerView.ViewHolder(root) {
-        private val topRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        private val coverFrame = FrameLayout(context).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(136))
+            outlineProvider = roundedOutline(18)
+            clipToOutline = true
         }
-        private val emojiTv = TextView(context).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        private val coverImg = ImageView(context).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        private val coverEmojiFallback = TextView(context).apply {
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 44f)
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
         private val moreBtn = ImageView(context).apply {
             setImageResource(R.drawable.ic_more_vert)
-            setPadding(dp(4), dp(4), dp(4), dp(4))
-            layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            layoutParams = FrameLayout.LayoutParams(dp(32), dp(32), Gravity.TOP or Gravity.END).apply {
+                setMargins(0, dp(6), dp(6), 0)
+            }
+        }
+        private val body = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(12))
         }
         private val titleTv = TextView(context).apply {
             typeface = Typeface.DEFAULT_BOLD
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, dp(10), 0, dp(2))
         }
-        private val countTv = TextView(context).apply {
+        private val prev1 = TextView(context).apply {
             maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(5), 0, 0)
+        }
+        private val prev2 = TextView(context).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(2), 0, 0)
         }
         init {
-            topRow.addView(emojiTv)
-            topRow.addView(moreBtn)
-            root.addView(topRow)
-            root.addView(titleTv)
-            root.addView(countTv)
+            coverFrame.addView(coverEmojiFallback)
+            coverFrame.addView(coverImg)
+            coverFrame.addView(moreBtn)
+            body.addView(titleTv)
+            body.addView(prev1)
+            body.addView(prev2)
+            root.addView(coverFrame)
+            root.addView(body)
         }
         fun bind(item: LibraryItem.PlaylistCard, t: ThemePreset, cardBg: Int) {
             if (item.isCreateAction) {
                 val stroke = (t.accent and 0x00FFFFFF) or (0x88 shl 24)
-                root.background = roundedBg(if (t.isDark) 0xFF1E222B.toInt() else 0xAAFFFFFF.toInt(), 18, stroke)
-                emojiTv.text = "➕"
+                root.background = roundedBg(if (t.isDark) 0xFF1E222B.toInt() else 0xDDFFFFFF.toInt(), 18, stroke)
+                root.elevation = 0f
+                coverImg.visibility = View.GONE
+                coverEmojiFallback.visibility = View.VISIBLE
+                coverEmojiFallback.text = "➕"
+                coverFrame.setBackgroundColor(if (t.isDark) 0xFF282D38.toInt() else 0xFFF5EAE3.toInt())
                 moreBtn.visibility = View.GONE
                 titleTv.text = item.title
                 titleTv.setTextColor(t.accent)
-                titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(15f))
-                countTv.text = context.getString(R.string.create_playlist_sub)
-                countTv.setTextColor(t.textSecondary)
-                countTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(11.5f))
+                titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(14.5f))
+                prev1.text = context.getString(R.string.create_playlist_sub)
+                prev1.setTextColor(t.textSecondary)
+                prev1.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(11.5f))
+                prev2.text = " "
                 root.setOnClickListener { onPlaylistClick(item) }
                 root.setOnLongClickListener(null)
-            } else {
-                root.background = roundedBg(cardBg, 18)
-                root.elevation = dp(1).toFloat()
-                emojiTv.text = item.icon
-                titleTv.text = item.title
-                titleTv.setTextColor(t.textPrimary)
-                titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(15f))
-                countTv.text = context.getString(R.string.tracks_count, item.count)
-                countTv.setTextColor(t.textSecondary)
-                countTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(12f))
-                if (item.isCustom) {
-                    moreBtn.visibility = View.VISIBLE
-                    moreBtn.setColorFilter(t.textSecondary)
-                    moreBtn.setOnClickListener { onPlaylistMenuClick(item) }
-                    root.setOnLongClickListener {
-                        onPlaylistMenuClick(item)
-                        true
-                    }
-                } else {
-                    moreBtn.visibility = View.GONE
-                    root.setOnLongClickListener(null)
-                }
-                root.setOnClickListener { onPlaylistClick(item) }
+                return
             }
+
+            root.background = roundedBg(cardBg, 18)
+            root.elevation = dp(1).toFloat()
+            val tint = MusicThemes.ALBUM_PASTELS[abs(item.id.hashCode()) % MusicThemes.ALBUM_PASTELS.size]
+            coverFrame.setBackgroundColor(if (t.isDark) 0xFF2D3240.toInt() else tint)
+            coverEmojiFallback.visibility = View.VISIBLE
+            coverEmojiFallback.text = item.icon
+            coverImg.visibility = View.GONE
+            val bindKey = "${item.id}_${item.sampleUris.firstOrNull().orEmpty()}"
+            coverImg.tag = bindKey
+
+            if (item.sampleUris.isNotEmpty()) {
+                AlbumArtLoader.loadFirstEmbeddedAsync(context, item.sampleUris) { bmp ->
+                    if (coverImg.tag == bindKey && bmp != null) {
+                        coverImg.setImageBitmap(bmp)
+                        coverImg.visibility = View.VISIBLE
+                    }
+                }
+            }
+
+            titleTv.text = "${item.icon} ${item.title}"
+            titleTv.setTextColor(t.textPrimary)
+            titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(14.5f))
+            if (item.preview1 != null) {
+                prev1.text = "♪ ${item.preview1}"
+            } else {
+                prev1.text = context.getString(R.string.tracks_count, item.count)
+            }
+            prev1.setTextColor(t.textSecondary)
+            prev1.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(11.5f))
+
+            if (item.preview2 != null) {
+                prev2.text = "♪ ${item.preview2}"
+            } else {
+                prev2.text = if (item.preview1 != null) context.getString(R.string.tracks_count, item.count) else " "
+            }
+            prev2.setTextColor(t.textSecondary)
+            prev2.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(11.5f))
+
+            if (item.isCustom) {
+                moreBtn.visibility = View.VISIBLE
+                moreBtn.background = roundedBg(0x66000000, 16)
+                moreBtn.setColorFilter(Color.WHITE)
+                moreBtn.setOnClickListener { onPlaylistMenuClick(item) }
+                root.setOnLongClickListener {
+                    onPlaylistMenuClick(item)
+                    true
+                }
+            } else {
+                moreBtn.visibility = View.GONE
+                root.setOnLongClickListener(null)
+            }
+            root.setOnClickListener { onPlaylistClick(item) }
         }
     }
 
-    inner class GroupVH(val root: LinearLayout) : RecyclerView.ViewHolder(root) {
-        private val coverImg = ImageView(context).apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP
+    // Lark-style 2-column Artist card with large circular avatar + bold name + 2 song previews
+    inner class ArtistVH(val root: LinearLayout) : RecyclerView.ViewHolder(root) {
+        private val avatarBox = FrameLayout(context).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(116), dp(116)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(10)
+            }
+            outlineProvider = circleOutline
             clipToOutline = true
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginEnd = dp(12) }
         }
-        private val badgeTv = TextView(context).apply {
+        private val avatarFallback = TextView(context).apply {
+            text = "🎤"
             gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginEnd = dp(12) }
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 38f)
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
-        private val col = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        private val avatarImg = ImageView(context).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
-        private val titleTv = TextView(context).apply {
+        private val nameTv = TextView(context).apply {
             typeface = Typeface.DEFAULT_BOLD
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(5)
+            }
+        }
+        private val prev1 = TextView(context).apply {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
-        private val subTv = TextView(context).apply {
+        private val prev2 = TextView(context).apply {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(2), 0, 0)
         }
         init {
-            col.addView(titleTv)
-            col.addView(subTv)
-            root.addView(coverImg)
-            root.addView(badgeTv)
-            root.addView(col)
+            avatarBox.addView(avatarFallback)
+            avatarBox.addView(avatarImg)
+            root.addView(avatarBox)
+            root.addView(nameTv)
+            root.addView(prev1)
+            root.addView(prev2)
         }
-        fun bind(item: LibraryItem.GroupRow, t: ThemePreset, cardBg: Int) {
-            root.background = roundedBg(cardBg, 15)
-            titleTv.text = item.title
-            titleTv.setTextColor(t.textPrimary)
-            titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(14.5f))
-            subTv.text = item.subtitle
-            subTv.setTextColor(t.textSecondary)
-            subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(12f))
-            if (item.sampleUri != null) {
-                coverImg.visibility = View.VISIBLE
-                badgeTv.visibility = View.GONE
-                coverImg.background = roundedBg(t.accent, 10)
-                coverImg.tag = item.sampleUri
-                val cached = AlbumArtLoader.getCachedOrNull(item.sampleUri)
-                if (cached != null) {
-                    coverImg.setImageBitmap(cached)
-                } else {
-                    coverImg.setImageResource(R.drawable.ic_music_note)
-                    AlbumArtLoader.loadAsync(context, item.sampleUri, t) { bmp ->
-                        if (coverImg.tag == item.sampleUri) coverImg.setImageBitmap(bmp)
+        fun bind(item: LibraryItem.ArtistCard, t: ThemePreset, cardBg: Int) {
+            root.background = roundedBg(cardBg, 18)
+            root.elevation = dp(1).toFloat()
+            val tint = MusicThemes.ALBUM_PASTELS[abs(item.artistName.hashCode()) % MusicThemes.ALBUM_PASTELS.size]
+            avatarBox.setBackgroundColor(if (t.isDark) 0xFF2D3240.toInt() else tint)
+            avatarImg.visibility = View.GONE
+            val bindKey = "art_${item.artistName}_${item.sampleUris.firstOrNull().orEmpty()}"
+            avatarImg.tag = bindKey
+
+            if (item.sampleUris.isNotEmpty()) {
+                AlbumArtLoader.loadFirstEmbeddedAsync(context, item.sampleUris) { bmp ->
+                    if (avatarImg.tag == bindKey && bmp != null) {
+                        avatarImg.setImageBitmap(bmp)
+                        avatarImg.visibility = View.VISIBLE
                     }
                 }
-            } else {
-                coverImg.visibility = View.GONE
-                badgeTv.visibility = View.VISIBLE
-                badgeTv.text = item.badge
-                badgeTv.background = roundedBg(t.miniBarBg, 10)
             }
-            root.setOnClickListener { onGroupClick(item.key) }
+
+            nameTv.text = item.artistName
+            nameTv.setTextColor(t.textPrimary)
+            nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(15f))
+            prev1.text = if (item.preview1 != null) "♪ ${item.preview1}" else context.getString(R.string.tracks_count, item.count)
+            prev1.setTextColor(t.textSecondary)
+            prev1.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(11.5f))
+            prev2.text = if (item.preview2 != null) "♪ ${item.preview2}" else " "
+            prev2.setTextColor(t.textSecondary)
+            prev2.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(11.5f))
+            root.setOnClickListener { onArtistClick(item.artistName) }
+        }
+    }
+
+    // Lark-style 2-column Album card with pastel rounded square + circular disc cover + bold title + 2 song previews
+    inner class AlbumVH(val root: LinearLayout) : RecyclerView.ViewHolder(root) {
+        private val topPastelBox = FrameLayout(context).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(138))
+            outlineProvider = roundedOutline(18)
+            clipToOutline = true
+        }
+        private val discBox = FrameLayout(context).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(110), dp(110), Gravity.CENTER)
+            outlineProvider = circleOutline
+            clipToOutline = true
+        }
+        private val discFallback = TextView(context).apply {
+            text = "💿"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 40f)
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        private val discImg = ImageView(context).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        private val body = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(12))
+        }
+        private val nameTv = TextView(context).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(5)
+            }
+        }
+        private val prev1 = TextView(context).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        private val prev2 = TextView(context).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(2), 0, 0)
+        }
+        init {
+            discBox.addView(discFallback)
+            discBox.addView(discImg)
+            topPastelBox.addView(discBox)
+            body.addView(nameTv)
+            body.addView(prev1)
+            body.addView(prev2)
+            root.addView(topPastelBox)
+            root.addView(body)
+        }
+        fun bind(item: LibraryItem.AlbumCard, t: ThemePreset, cardBg: Int) {
+            root.background = roundedBg(cardBg, 18)
+            root.elevation = dp(1).toFloat()
+            val pastel = MusicThemes.ALBUM_PASTELS[abs(item.colorSeed) % MusicThemes.ALBUM_PASTELS.size]
+            topPastelBox.setBackgroundColor(if (t.isDark) 0xFF2B3140.toInt() else pastel)
+            discBox.setBackgroundColor(if (t.isDark) 0xFF1C202B.toInt() else 0x55FFFFFF)
+            discImg.visibility = View.GONE
+            val bindKey = "alb_${item.albumName}_${item.sampleUris.firstOrNull().orEmpty()}"
+            discImg.tag = bindKey
+
+            if (item.sampleUris.isNotEmpty()) {
+                AlbumArtLoader.loadFirstEmbeddedAsync(context, item.sampleUris) { bmp ->
+                    if (discImg.tag == bindKey && bmp != null) {
+                        discImg.setImageBitmap(bmp)
+                        discImg.visibility = View.VISIBLE
+                    }
+                }
+            }
+
+            nameTv.text = item.albumName
+            nameTv.setTextColor(t.textPrimary)
+            nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(14.5f))
+            prev1.text = if (item.preview1 != null) "♪ ${item.preview1}" else context.getString(R.string.tracks_count, item.count)
+            prev1.setTextColor(t.textSecondary)
+            prev1.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(11.5f))
+            prev2.text = if (item.preview2 != null) "♪ ${item.preview2}" else " "
+            prev2.setTextColor(t.textSecondary)
+            prev2.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(11.5f))
+            root.setOnClickListener { onAlbumClick(item.albumName) }
         }
     }
 
@@ -488,7 +721,7 @@ class LibraryAdapter(
 
 class LyricListAdapter(
     private val context: Context,
-    private val onLineClick: (LyricLine) -> Unit
+    private val onLineClick: (Int, LyricLine) -> Unit
 ) : RecyclerView.Adapter<LyricListAdapter.LineVH>() {
 
     private var lines: List<LyricLine> = emptyList()
@@ -526,7 +759,7 @@ class LyricListAdapter(
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): LineVH {
         val tv = TextView(context).apply {
-            setPadding(dp(4), dp(11), dp(4), dp(11))
+            setPadding(dp(4), dp(12), dp(4), dp(12))
             setLineSpacing(dp(4).toFloat(), 1.0f)
             layoutParams = RecyclerView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -549,9 +782,14 @@ class LyricListAdapter(
             holder.tv.typeface = Typeface.DEFAULT
             holder.tv.setTextColor(theme.textSecondary)
             holder.tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(16.5f))
-            holder.tv.alpha = 0.85f
+            holder.tv.alpha = 0.82f
         }
-        holder.tv.setOnClickListener { onLineClick(item) }
+        holder.tv.setOnClickListener {
+            val pos = holder.bindingAdapterPosition
+            if (pos in lines.indices) {
+                onLineClick(pos, lines[pos])
+            }
+        }
     }
 
     class LineVH(val tv: TextView) : RecyclerView.ViewHolder(tv)

@@ -13,11 +13,13 @@ import android.os.Handler
 import android.os.Looper
 import android.util.LruCache
 import androidx.core.content.ContextCompat
+import java.util.Collections
 import java.util.concurrent.Executors
 
 object AlbumArtLoader {
-    private val cache = LruCache<String, Bitmap>(24)
-    private val executor = Executors.newFixedThreadPool(2)
+    private val cache = LruCache<String, Bitmap>(72)
+    private val noArtUris: MutableSet<String> = Collections.synchronizedSet(HashSet())
+    private val executor = Executors.newFixedThreadPool(3)
     private val mainHandler = Handler(Looper.getMainLooper())
 
     fun getCachedOrNull(uriString: String): Bitmap? = cache.get(uriString)
@@ -28,10 +30,49 @@ object AlbumArtLoader {
             callback(hit)
             return
         }
+        if (noArtUris.contains(uriString)) {
+            callback(makePlaceholder(context, theme))
+            return
+        }
         executor.execute {
-            val bmp = extractEmbedded(context, uriString) ?: makePlaceholder(context, theme)
-            cache.put(uriString, bmp)
-            mainHandler.post { callback(bmp) }
+            val bmp = extractEmbedded(context, uriString, 512)
+            if (bmp != null) {
+                cache.put(uriString, bmp)
+                mainHandler.post { callback(bmp) }
+            } else {
+                noArtUris.add(uriString)
+                val ph = makePlaceholder(context, theme)
+                mainHandler.post { callback(ph) }
+            }
+        }
+    }
+
+    fun loadFirstEmbeddedAsync(context: Context, uris: List<String>, callback: (Bitmap?) -> Unit) {
+        if (uris.isEmpty()) {
+            callback(null)
+            return
+        }
+        for (u in uris) {
+            val hit = cache.get(u)
+            if (hit != null) {
+                callback(hit)
+                return
+            }
+        }
+        executor.execute {
+            var found: Bitmap? = null
+            for (u in uris.take(4)) {
+                if (noArtUris.contains(u)) continue
+                val bmp = cache.get(u) ?: extractEmbedded(context, u, 360)
+                if (bmp != null) {
+                    cache.put(u, bmp)
+                    found = bmp
+                    break
+                } else {
+                    noArtUris.add(u)
+                }
+            }
+            mainHandler.post { callback(found) }
         }
     }
 
@@ -47,7 +88,23 @@ object AlbumArtLoader {
         }
     }
 
-    private fun extractEmbedded(context: Context, uriString: String): Bitmap? {
+    fun extractMeta(context: Context, uriString: String): CachedTrackMeta? {
+        val mmr = MediaMetadataRetriever()
+        return try {
+            mmr.setDataSource(context, Uri.parse(uriString))
+            val title = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)?.trim().orEmpty()
+            val artist = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)?.trim().orEmpty()
+            val album = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)?.trim().orEmpty()
+            val dur = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            CachedTrackMeta(title, artist, album, dur)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { mmr.release() }
+        }
+    }
+
+    private fun extractEmbedded(context: Context, uriString: String, targetSize: Int): Bitmap? {
         val mmr = MediaMetadataRetriever()
         return try {
             mmr.setDataSource(context, Uri.parse(uriString))
@@ -55,7 +112,7 @@ object AlbumArtLoader {
             val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
             var sample = 1
-            while (opts.outWidth / sample > 640 || opts.outHeight / sample > 640) {
+            while (opts.outWidth / sample > targetSize || opts.outHeight / sample > targetSize) {
                 sample *= 2
             }
             val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
@@ -68,7 +125,7 @@ object AlbumArtLoader {
     }
 
     fun makePlaceholder(context: Context, theme: ThemePreset): Bitmap {
-        val size = 512
+        val size = 360
         val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -81,11 +138,11 @@ object AlbumArtLoader {
         val circlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = 0x26FFFFFF
         }
-        canvas.drawCircle(size * 0.8f, size * 0.2f, 140f, circlePaint)
-        canvas.drawCircle(size * 0.2f, size * 0.85f, 110f, circlePaint)
+        canvas.drawCircle(size * 0.8f, size * 0.2f, 96f, circlePaint)
+        canvas.drawCircle(size * 0.2f, size * 0.85f, 76f, circlePaint)
         val note = ContextCompat.getDrawable(context, R.drawable.ic_music_note)?.mutate()
         if (note != null) {
-            val pad = 148
+            val pad = 104
             note.setTint(0xFFFFFFFF.toInt())
             note.setBounds(pad, pad, size - pad, size - pad)
             note.draw(canvas)

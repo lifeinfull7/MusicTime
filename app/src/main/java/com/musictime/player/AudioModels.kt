@@ -14,7 +14,8 @@ data class Track(
     val folderName: String,
     val uriString: String,
     val durationMs: Long,
-    val filePath: String = ""
+    val filePath: String = "",
+    val folderPath: String = folderName
 ) {
     val uri: Uri get() = Uri.parse(uriString)
 }
@@ -23,6 +24,13 @@ data class CustomPlaylist(
     val id: String,
     val name: String,
     val icon: String
+)
+
+data class CachedTrackMeta(
+    val title: String,
+    val artist: String,
+    val album: String,
+    val durationMs: Long
 )
 
 enum class PlaylistTag(val key: String, val icon: String, val labelResId: Int) {
@@ -100,10 +108,20 @@ object MusicThemes {
             0xFFF9FAFB.toInt(), 0xFFA1A1AA.toInt(), true
         )
     )
+
+    val ALBUM_PASTELS = intArrayOf(
+        0xFFE3F2A8.toInt(),
+        0xFFFFD5B5.toInt(),
+        0xFFB5DCF2.toInt(),
+        0xFFE5D4F7.toInt(),
+        0xFFC8F0DF.toInt(),
+        0xFFFFD4DF.toInt()
+    )
 }
 
 class LocalStore(context: Context) {
     private val prefs = context.getSharedPreferences("musictime_store", Context.MODE_PRIVATE)
+    private val metaPrefs = context.getSharedPreferences("musictime_meta_cache", Context.MODE_PRIVATE)
 
     var autoScanEnabled: Boolean
         get() = prefs.getBoolean("auto_scan", true)
@@ -112,6 +130,11 @@ class LocalStore(context: Context) {
     var antiDuckEnabled: Boolean
         get() = prefs.getBoolean("anti_duck", false)
         set(v) = prefs.edit().putBoolean("anti_duck", v).apply()
+
+    // 0 = 仅显示总路径文件夹(层级浏览), 1 = 显示歌曲名所在路径文件夹(平铺叶目录)
+    var folderViewMode: Int
+        get() = prefs.getInt("folder_view_mode", 0)
+        set(v) = prefs.edit().putInt("folder_view_mode", v).apply()
 
     var themeIndex: Int
         get() = prefs.getInt("theme_index", 0)
@@ -272,11 +295,39 @@ class LocalStore(context: Context) {
         saveStringList("imported_folders", list.toList())
     }
 
+    fun removeFolderUri(uri: String) {
+        val list = getImportedFolders().filterNot { it == uri }
+        saveStringList("imported_folders", list)
+    }
+
     fun clearImportedFolders() {
         saveStringList("imported_folders", emptyList())
     }
 
     fun getImportedFolders(): List<String> = loadStringList("imported_folders")
+
+    fun getCachedMeta(cacheKey: String): CachedTrackMeta? {
+        val raw = metaPrefs.getString(cacheKey, null) ?: return null
+        return runCatching {
+            val o = JSONObject(raw)
+            CachedTrackMeta(
+                title = o.optString("t", ""),
+                artist = o.optString("a", ""),
+                album = o.optString("al", ""),
+                durationMs = o.optLong("d", 0L)
+            )
+        }.getOrNull()
+    }
+
+    fun saveCachedMeta(cacheKey: String, meta: CachedTrackMeta) {
+        val o = JSONObject().apply {
+            put("t", meta.title)
+            put("a", meta.artist)
+            put("al", meta.album)
+            put("d", meta.durationMs)
+        }
+        metaPrefs.edit().putString(cacheKey, o.toString()).apply()
+    }
 
     fun saveLyric(trackId: String, lrcText: String) {
         prefs.edit().putString("lrc_$trackId", lrcText).apply()
@@ -290,6 +341,7 @@ class LocalStore(context: Context) {
         val root = JSONObject()
         root.put("auto_scan", autoScanEnabled)
         root.put("anti_duck", antiDuckEnabled)
+        root.put("folder_view_mode", folderViewMode)
         root.put("theme_index", themeIndex)
         root.put("size_scale", sizeScaleMode)
         root.put("volume_percent", volumePercent)
@@ -334,6 +386,7 @@ class LocalStore(context: Context) {
         val ed = prefs.edit()
         if (root.has("auto_scan")) ed.putBoolean("auto_scan", root.getBoolean("auto_scan"))
         if (root.has("anti_duck")) ed.putBoolean("anti_duck", root.getBoolean("anti_duck"))
+        if (root.has("folder_view_mode")) ed.putInt("folder_view_mode", root.getInt("folder_view_mode"))
         if (root.has("theme_index")) ed.putInt("theme_index", root.getInt("theme_index"))
         if (root.has("size_scale")) ed.putInt("size_scale", root.getInt("size_scale"))
         if (root.has("volume_percent")) ed.putInt("volume_percent", root.getInt("volume_percent"))

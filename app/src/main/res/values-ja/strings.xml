@@ -107,4 +107,14 @@
     <string name="qs_tile_sub">クイック設定に音楽時間起動タイルを追加</string>
     <string name="language_sub">10言語に対応</string>
     <string name="backup_sub">ローカルJSONでバックアップ・復元</string>
+    <string name="unknown_artist">不明なアーティスト</string>
+    <string name="unknown_album">不明なアルバム</string>
+    <string name="scanning_folder">フォルダをスキャン中...</string>
+    <string name="scan_done_count">%1$d 曲を読み込みました</string>
+    <string name="manage_folders">読込フォルダ管理</string>
+    <string name="folder_view_mode_label">フォルダ表示モード</string>
+    <string name="folder_mode_tree">親フォルダ階層表示</string>
+    <string name="folder_mode_flat">曲フォルダ一覧表示</string>
+    <string name="toggle_tree_label">階層表示 ⇄</string>
+    <string name="toggle_flat_label">一覧表示 ⇄</string>
 </resources>
