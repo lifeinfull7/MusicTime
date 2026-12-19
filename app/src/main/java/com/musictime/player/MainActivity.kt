@@ -741,6 +741,7 @@ class MainActivity : AppCompatActivity() {
         viewPager = ViewPager2(this).apply {
             orientation = ViewPager2.ORIENTATION_HORIZONTAL
             offscreenPageLimit = 4
+            runCatching { val rvField = ViewPager2::class.java.getDeclaredField("mRecyclerView"); rvField.isAccessible = true; val innerRv = rvField.get(this) as RecyclerView; val slopField = RecyclerView::class.java.getDeclaredField("mTouchSlop"); slopField.isAccessible = true; val slop = slopField.getInt(innerRv); slopField.setInt(innerRv, (slop * 2.2f).toInt()); innerRv.setItemViewCacheSize(5) }
             adapter = TabPagerAdapter()
             setCurrentItem(currentTabIndex, false)
             registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
