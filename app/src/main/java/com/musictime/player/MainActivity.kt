@@ -302,9 +302,8 @@ class MainActivity : AppCompatActivity() {
 
         fun restoreScrollState(key: String) {
             val saved = scrollStates[key] ?: return
-            recycler.post {
-                gridManager.scrollToPositionWithOffset(saved.first, saved.second)
-            }
+            recycler.stopScroll()
+            gridManager.scrollToPositionWithOffset(saved.first, saved.second)
         }
 
         init {
@@ -3379,8 +3378,8 @@ class MainActivity : AppCompatActivity() {
 
         when {
             restoreSavedScroll -> page.restoreScrollState(currentScrollKeyForTab(tabIndex))
-            resetScrollToTop -> page.recycler.post { page.gridManager.scrollToPositionWithOffset(0, 0) }
-            preservedPos != null -> page.recycler.post { page.gridManager.scrollToPositionWithOffset(preservedPos.first, preservedPos.second) }
+            resetScrollToTop -> { page.recycler.stopScroll(); page.gridManager.scrollToPositionWithOffset(0, 0) }
+            preservedPos != null -> { page.recycler.stopScroll(); page.gridManager.scrollToPositionWithOffset(preservedPos.first, preservedPos.second) }
         }
     }
 

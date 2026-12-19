@@ -107,10 +107,11 @@ class MusicPlaybackService : Service() {
 
     private val abCheckRunnable = object : Runnable {
         override fun run() {
-            if (::player.isInitialized && player.isPlaying && isAbActive) {
-                if (player.currentPosition >= abEndMs) {
-                    player.seekTo(abStartMs)
-                }
+            if (::player.isInitialized && player.isPlaying) {
+                if (isAbActive && player.currentPosition >= abEndMs) { player.seekTo(abStartMs) }
+                val dur = player.duration; val pos = player.currentPosition
+                val inTail = store.gaplessSkipSilenceEnabled && dur > 20_000L && dur != C.TIME_UNSET && pos >= dur - 12_000L && pos < dur
+                if (player.skipSilenceEnabled != inTail) { player.skipSilenceEnabled = inTail }
             }
             mainHandler.postDelayed(this, 150L)
         }
@@ -166,7 +167,7 @@ class MusicPlaybackService : Service() {
 
         player = ExoPlayer.Builder(this).build().apply {
             setAudioAttributes(buildAudioAttributes(useAntiDuckChannel), !allowMixPlayback)
-            skipSilenceEnabled = store.gaplessSkipSilenceEnabled
+            skipSilenceEnabled = false
             playbackParameters = PlaybackParameters(store.playbackSpeed, store.playbackPitch)
             addListener(object : Player.Listener {
                 override fun onAudioSessionIdChanged(audioSessionId: Int) {
@@ -243,7 +244,7 @@ class MusicPlaybackService : Service() {
 
     fun setGaplessSkipSilence(enabled: Boolean) {
         store.gaplessSkipSilenceEnabled = enabled
-        player.skipSilenceEnabled = enabled
+        if (!enabled && ::player.isInitialized && player.skipSilenceEnabled) { player.skipSilenceEnabled = false }
     }
 
     fun setPlaybackSpeedAndPitch(speed: Float, pitch: Float) {
@@ -465,6 +466,7 @@ class MusicPlaybackService : Service() {
     }
 
     private fun handleNewTrack(track: Track) {
+        if (::player.isInitialized && player.skipSilenceEnabled) player.skipSilenceEnabled = false
         currentTrack = track
         store.lastTrackId = track.id
         store.incrementPlayCount(track.id)
