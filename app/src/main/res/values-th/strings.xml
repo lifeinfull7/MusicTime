@@ -163,5 +163,13 @@
     <string name="batch_done_added">Added %1$d tracks to %2$s</string>
     <string name="batch_done_removed">Removed %1$d tracks</string>
     <string name="follow_sys_vol_label">Follow System Volume</string>
-    <string name="follow_sys_vol_sub">Off = keep MusicTime loudness constant when adjusting phone volume keys</string>
+    <string name="follow_sys_vol_sub">On: sync slider with phone keys (cleanest audio). Off: independent slider with auto-compensation (cannot override system mute=0)</string>
+    <string name="notif_close">Close</string>
+    <string name="sys_volume_format">System Volume: %1$d%%</string>
+    <string name="stat_today_label">Today</string>
+    <string name="history_stats_title">Listening History</string>
+    <string name="history_empty">No daily listening records yet.</string>
+    <string name="crash_dialog_title">Last Crash Log</string>
+    <string name="copy_log">Copy Log</string>
+    <string name="copied_toast">Copied to clipboard</string>
 </resources>

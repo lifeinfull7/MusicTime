@@ -2,6 +2,8 @@ package com.musictime.player
 
 import android.Manifest
 import android.app.StatusBarManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Intent
 import android.content.ServiceConnection
@@ -204,8 +206,10 @@ class MainActivity : AppCompatActivity() {
     // Full-screen Clean Settings page
     private lateinit var settingsScreen: LinearLayout
     private lateinit var settingsContent: LinearLayout
+    private var settingsStatsTodayTv: TextView? = null
     private var settingsStatsPlayTv: TextView? = null
     private var settingsStatsOpenTv: TextView? = null
+    private var isUpdatingVolumeSlider = false
 
     private var lyricImportTargetTrack: Track? = null
     private var lyricExportTargetTrack: Track? = null
@@ -397,8 +401,12 @@ class MainActivity : AppCompatActivity() {
             musicService?.onPlayStateChangedListener = { isPlaying ->
                 runOnUiThread { updatePlayPauseIcons(isPlaying) }
             }
+            musicService?.onSystemVolumeChangedListener = { _, _ ->
+                runOnUiThread { syncVolumeSliderUi() }
+            }
             musicService?.currentTrack?.let { syncCurrentTrackUi(it) }
             updatePlayPauseIcons(musicService?.player?.isPlaying == true)
+            syncVolumeSliderUi()
             updateAbPillText()
             updateSpeedPillText()
             tryAutoPlayOnLaunch()
@@ -542,15 +550,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // 1-second listening stats ticker
+    // 1-second foreground open-time ticker & live stats refresh
     private val statsTickRunnable = object : Runnable {
         override fun run() {
-            store.appOpenSeconds += 1
-            if (musicService?.player?.isPlaying == true) {
-                store.totalPlaySeconds += 1
-            }
+            store.addAppOpenSecond()
             if (isSettingsOpen) {
-                settingsStatsPlayTv?.text = formatSeconds(store.totalPlaySeconds)
+                val s = musicService?.store ?: store
+                settingsStatsTodayTv?.text = formatSeconds(s.getTodayPlaySeconds())
+                settingsStatsPlayTv?.text = formatSeconds(s.totalPlaySeconds)
                 settingsStatsOpenTv?.text = formatSeconds(store.appOpenSeconds)
             }
             handler.postDelayed(this, 1000L)
@@ -592,13 +599,56 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
+        installCrashRecorder()
         val svcIntent = Intent(this, MusicPlaybackService::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(svcIntent) else startService(svcIntent)
-        bindService(svcIntent, serviceConnection, BIND_AUTO_CREATE)
+        runCatching { startService(svcIntent) }
+        runCatching { bindService(svcIntent, serviceConnection, BIND_AUTO_CREATE) }
 
         reloadLibraryAsync()
         handler.post(fastSyncRunnable)
         handler.post(statsTickRunnable)
+    }
+
+    private fun installCrashRecorder() {
+        val crashFile = File(filesDir, "last_crash.txt")
+        if (crashFile.exists()) {
+            val trace = runCatching { crashFile.readText(Charsets.UTF_8) }.getOrDefault("")
+            runCatching { crashFile.delete() }
+            if (trace.isNotBlank()) {
+                handler.postDelayed({
+                    runCatching {
+                        AlertDialog.Builder(this)
+                            .setTitle(getString(R.string.crash_dialog_title))
+                            .setMessage(trace.take(1500))
+                            .setPositiveButton(getString(R.string.copy_log)) { _, _ ->
+                                val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("MusicTimeCrash", trace))
+                                Toast.makeText(this, getString(R.string.copied_toast), Toast.LENGTH_SHORT).show()
+                            }
+                            .setNegativeButton(getString(R.string.ok), null)
+                            .show()
+                    }
+                }, 600L)
+            }
+        }
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, ex ->
+            runCatching {
+                val txt = android.util.Log.getStackTraceString(ex)
+                crashFile.writeText(txt, Charsets.UTF_8)
+            }
+            prev?.uncaughtException(thread, ex)
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        store.flushStatsNow()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        store.flushStatsNow()
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -1483,9 +1533,20 @@ class MainActivity : AppCompatActivity() {
             progress = store.volumePercent
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                    store.volumePercent = progress
-                    npVolumeLabel.text = getString(R.string.volume_format, progress)
-                    musicService?.setIndependentVolume(progress)
+                    if (isUpdatingVolumeSlider || !fromUser) return
+                    if (store.followSystemVolume) {
+                        val svc = musicService
+                        if (svc != null) {
+                            svc.setSystemMusicVolume(progress)
+                            val (_, maxV) = svc.getSystemVolumePair()
+                            val pct = ((progress * 100f) / maxV.coerceAtLeast(1)).toInt().coerceIn(0, 100)
+                            npVolumeLabel.text = getString(R.string.sys_volume_format, pct)
+                        }
+                    } else {
+                        store.volumePercent = progress
+                        npVolumeLabel.text = getString(R.string.volume_format, progress)
+                        musicService?.setIndependentVolume(progress)
+                    }
                 }
                 override fun onStartTrackingTouch(seekBar: SeekBar?) {}
                 override fun onStopTrackingTouch(seekBar: SeekBar?) {}
@@ -2230,16 +2291,25 @@ class MainActivity : AppCompatActivity() {
             col.addView(lblTv)
             return col to valTv
         }
-        val (c1, v1) = statCol(getString(R.string.stat_play_label), formatSeconds(store.totalPlaySeconds))
+        val statSource = musicService?.store ?: store
+        val (c0, v0) = statCol(getString(R.string.stat_today_label), formatSeconds(statSource.getTodayPlaySeconds()))
+        val (c1, v1) = statCol(getString(R.string.stat_play_label), formatSeconds(statSource.totalPlaySeconds))
         val (c2, v2) = statCol(getString(R.string.stat_open_label), formatSeconds(store.appOpenSeconds))
+        settingsStatsTodayTv = v0
         settingsStatsPlayTv = v1
         settingsStatsOpenTv = v2
+        statsCard.addView(c0)
+        statsCard.addView(View(this).apply {
+            setBackgroundColor(dividerColor)
+            layoutParams = LinearLayout.LayoutParams(dp(1), dp(36)).apply { gravity = Gravity.CENTER_VERTICAL }
+        })
         statsCard.addView(c1)
         statsCard.addView(View(this).apply {
             setBackgroundColor(dividerColor)
             layoutParams = LinearLayout.LayoutParams(dp(1), dp(36)).apply { gravity = Gravity.CENTER_VERTICAL }
         })
         statsCard.addView(c2)
+        statsCard.setOnClickListener { showListeningHistoryDialog() }
         settingsContent.addView(statsCard)
 
         fun sectionTitle(text: String) {
@@ -2358,6 +2428,7 @@ class MainActivity : AppCompatActivity() {
         ) { checked ->
             store.followSystemVolume = checked
             musicService?.setFollowSystemVolume(checked)
+            syncVolumeSliderUi()
         }
         addDivider(playbackCard)
         addSwitchRow(
@@ -2471,6 +2542,26 @@ class MainActivity : AppCompatActivity() {
         val dataCard = makeCard()
         addClickRow(dataCard, getString(R.string.btn_backup), getString(R.string.backup_sub)) { showBackupDialog() }
         settingsContent.addView(dataCard)
+    }
+
+    private fun showListeningHistoryDialog() {
+        val statSource = musicService?.store ?: store
+        val history = statSource.getDailyPlayHistory()
+        val sb = StringBuilder()
+        sb.append(getString(R.string.stat_play_label)).append(": ").append(formatSeconds(statSource.totalPlaySeconds)).append("\n")
+        sb.append(getString(R.string.stat_open_label)).append(": ").append(formatSeconds(store.appOpenSeconds)).append("\n\n")
+        if (history.isEmpty()) {
+            sb.append(getString(R.string.history_empty))
+        } else {
+            history.take(30).forEach { (date, sec) ->
+                sb.append(date).append("   •   ").append(formatSeconds(sec)).append("\n")
+            }
+        }
+        AlertDialog.Builder(this)
+            .setTitle(getString(R.string.history_stats_title))
+            .setMessage(sb.toString().trim())
+            .setPositiveButton(getString(R.string.ok), null)
+            .show()
     }
 
     private fun showDurationFilterDialog() {
@@ -2697,6 +2788,31 @@ class MainActivity : AppCompatActivity() {
         if (currentLyrics.isEmpty()) renderLyricsEmptyBox()
     }
 
+    private fun syncVolumeSliderUi() {
+        if (!::npVolumeSeek.isInitialized || !::npVolumeLabel.isInitialized) return
+        isUpdatingVolumeSlider = true
+        try {
+            if (store.followSystemVolume) {
+                val pair = musicService?.getSystemVolumePair() ?: run {
+                    val am = getSystemService(AUDIO_SERVICE) as? android.media.AudioManager
+                    val c = am?.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) ?: 10
+                    val m = am?.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC)?.coerceAtLeast(1) ?: 15
+                    c to m
+                }
+                npVolumeSeek.max = pair.second
+                npVolumeSeek.progress = pair.first.coerceIn(0, pair.second)
+                val pct = ((pair.first * 100f) / pair.second.coerceAtLeast(1)).toInt().coerceIn(0, 100)
+                npVolumeLabel.text = getString(R.string.sys_volume_format, pct)
+            } else {
+                npVolumeSeek.max = 200
+                npVolumeSeek.progress = store.volumePercent.coerceIn(0, 200)
+                npVolumeLabel.text = getString(R.string.volume_format, store.volumePercent)
+            }
+        } finally {
+            isUpdatingVolumeSlider = false
+        }
+    }
+
     private fun openNowPlaying() {
         isNowPlayingOpen = true
         isLyricsPageOpen = false
@@ -2708,6 +2824,7 @@ class MainActivity : AppCompatActivity() {
         lyricEditorScreen.visibility = View.GONE
         updateAbPillText()
         updateSpeedPillText()
+        syncVolumeSliderUi()
         refreshMoodButtonsUi()
     }
 
@@ -4079,7 +4196,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showEqualizerDialog() {
-        val eq = musicService?.equalizer
+        val eq = musicService?.getOrCreateEqualizer()
         if (eq == null) {
             Toast.makeText(this, getString(R.string.play_first_hint), Toast.LENGTH_SHORT).show()
             return
@@ -4263,6 +4380,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        store.flushStatsNow()
         handler.removeCallbacks(fastSyncRunnable)
         handler.removeCallbacks(statsTickRunnable)
         sleepRunnable?.let { handler.removeCallbacks(it) }

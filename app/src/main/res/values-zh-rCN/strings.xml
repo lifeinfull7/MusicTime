@@ -163,5 +163,13 @@
     <string name="batch_done_added">已将 %1$d 首加入「%2$s」</string>
     <string name="batch_done_removed">已移出 %1$d 首歌曲</string>
     <string name="follow_sys_vol_label">跟随系统音量调整</string>
-    <string name="follow_sys_vol_sub">关闭后：调节手机系统音量键时，自动补偿以保持本软件音量稳定</string>
+    <string name="follow_sys_vol_sub">开启：滑块与手机音量键实时同步、纯无杂音；关闭：独立滑块+自动反向补偿（系统静音为0时无法绕过）</string>
+    <string name="notif_close">关闭</string>
+    <string name="sys_volume_format">系统音量: %1$d%%</string>
+    <string name="stat_today_label">今日听歌</string>
+    <string name="history_stats_title">历史听歌时长记录</string>
+    <string name="history_empty">暂无按日听歌记录，播放音乐后会自动永久累计保存。</string>
+    <string name="crash_dialog_title">上次闪退诊断日志</string>
+    <string name="copy_log">复制日志</string>
+    <string name="copied_toast">已复制到剪贴板</string>
 </resources>

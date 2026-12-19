@@ -19,9 +19,10 @@ class MusicWidgetProvider : AppWidgetProvider() {
             isPlaying: Boolean,
             cover: Bitmap?
         ) {
+            runCatching {
             val mgr = AppWidgetManager.getInstance(context)
             val ids = mgr.getAppWidgetIds(ComponentName(context, MusicWidgetProvider::class.java))
-            if (ids.isEmpty()) return
+            if (ids.isEmpty()) return@runCatching
 
             val openIntent = Intent(context, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -57,6 +58,7 @@ class MusicWidgetProvider : AppWidgetProvider() {
 
             for (id in ids) {
                 mgr.updateAppWidget(id, views)
+            }
             }
         }
     }

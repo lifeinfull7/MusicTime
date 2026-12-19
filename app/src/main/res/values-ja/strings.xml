@@ -163,5 +163,13 @@
     <string name="batch_done_added">%1$d曲を%2$sに追加しました</string>
     <string name="batch_done_removed">%1$d曲を削除しました</string>
     <string name="follow_sys_vol_label">システム音量に連動</string>
-    <string name="follow_sys_vol_sub">オフ：端末の音量キーを操作してもアプリの音量を一定に維持</string>
+    <string name="follow_sys_vol_sub">オン：端末の音量キーと連動（ノイズなし）／オフ：独立音量と自動補正</string>
+    <string name="notif_close">閉じる</string>
+    <string name="sys_volume_format">システム音量: %1$d%%</string>
+    <string name="stat_today_label">今日の再生</string>
+    <string name="history_stats_title">再生時間の履歴</string>
+    <string name="history_empty">日別の再生履歴はまだありません。</string>
+    <string name="crash_dialog_title">前回のクラッシュログ</string>
+    <string name="copy_log">ログをコピー</string>
+    <string name="copied_toast">コピーしました</string>
 </resources>

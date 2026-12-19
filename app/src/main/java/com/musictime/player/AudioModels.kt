@@ -5,6 +5,9 @@ import android.net.Uri
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 
 data class Track(
@@ -211,13 +214,118 @@ class LocalStore(context: Context) {
         get() = prefs.getInt("play_mode", 0)
         set(v) = prefs.edit().putInt("play_mode", v).apply()
 
+    companion object {
+        private var statsLoaded = false
+        private var memTotalPlaySec = 0L
+        private var memAppOpenSec = 0L
+        private val dailyPlayMap = LinkedHashMap<String, Long>()
+        private var unsavedStatTicks = 0
+    }
+
+    private val statsFile: File get() = File(appContext.filesDir, "stats_history.json")
+
+    private fun todayDateKey(): String {
+        return SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).format(Date())
+    }
+
+    private fun ensureStatsLoaded() = synchronized(LocalStore::class.java) {
+        if (statsLoaded) return@synchronized
+        statsLoaded = true
+        val prefPlay = prefs.getLong("total_play_sec", 0L)
+        val prefOpen = prefs.getLong("app_open_sec", 0L)
+        var filePlay = 0L
+        var fileOpen = 0L
+        runCatching {
+            if (statsFile.exists()) {
+                val o = JSONObject(statsFile.readText(Charsets.UTF_8))
+                filePlay = o.optLong("total_play_sec", 0L)
+                fileOpen = o.optLong("app_open_sec", 0L)
+                o.optJSONObject("daily")?.let { d ->
+                    d.keys().forEach { k ->
+                        val v = d.optLong(k, 0L)
+                        if (v > 0L) dailyPlayMap[k] = v
+                    }
+                }
+            }
+        }
+        memTotalPlaySec = maxOf(prefPlay, filePlay)
+        memAppOpenSec = maxOf(prefOpen, fileOpen)
+        val dailySum = dailyPlayMap.values.sum()
+        if (dailySum > memTotalPlaySec) memTotalPlaySec = dailySum
+    }
+
+    fun addPlaySecond() = synchronized(LocalStore::class.java) {
+        ensureStatsLoaded()
+        memTotalPlaySec += 1L
+        val today = todayDateKey()
+        dailyPlayMap[today] = (dailyPlayMap[today] ?: 0L) + 1L
+        unsavedStatTicks++
+        if (unsavedStatTicks >= 10) flushStatsNow()
+    }
+
+    fun addAppOpenSecond() = synchronized(LocalStore::class.java) {
+        ensureStatsLoaded()
+        memAppOpenSec += 1L
+        unsavedStatTicks++
+        if (unsavedStatTicks >= 10) flushStatsNow()
+    }
+
+    fun flushStatsNow() = synchronized(LocalStore::class.java) {
+        ensureStatsLoaded()
+        unsavedStatTicks = 0
+        runCatching {
+            prefs.edit()
+                .putLong("total_play_sec", memTotalPlaySec)
+                .putLong("app_open_sec", memAppOpenSec)
+                .commit()
+        }
+        runCatching {
+            val root = JSONObject()
+            root.put("total_play_sec", memTotalPlaySec)
+            root.put("app_open_sec", memAppOpenSec)
+            val d = JSONObject()
+            dailyPlayMap.entries.sortedByDescending { it.key }.take(120).forEach { (k, v) ->
+                d.put(k, v)
+            }
+            root.put("daily", d)
+            statsFile.writeText(root.toString(), Charsets.UTF_8)
+        }
+    }
+
+    fun getTodayPlaySeconds(): Long = synchronized(LocalStore::class.java) {
+        ensureStatsLoaded()
+        dailyPlayMap[todayDateKey()] ?: 0L
+    }
+
+    fun getDailyPlayHistory(): List<Pair<String, Long>> = synchronized(LocalStore::class.java) {
+        ensureStatsLoaded()
+        dailyPlayMap.entries
+            .filter { it.value > 0L }
+            .sortedByDescending { it.key }
+            .map { it.key to it.value }
+    }
+
     var totalPlaySeconds: Long
-        get() = prefs.getLong("total_play_sec", 0L)
-        set(v) = prefs.edit().putLong("total_play_sec", v).apply()
+        get() {
+            ensureStatsLoaded()
+            return memTotalPlaySec
+        }
+        set(v) {
+            ensureStatsLoaded()
+            memTotalPlaySec = v.coerceAtLeast(0L)
+            flushStatsNow()
+        }
 
     var appOpenSeconds: Long
-        get() = prefs.getLong("app_open_sec", 0L)
-        set(v) = prefs.edit().putLong("app_open_sec", v).apply()
+        get() {
+            ensureStatsLoaded()
+            return memAppOpenSec
+        }
+        set(v) {
+            ensureStatsLoaded()
+            memAppOpenSec = v.coerceAtLeast(0L)
+            flushStatsNow()
+        }
 
     var lastOverlayLyric: String
         get() = prefs.getString("last_overlay_lyric", "MusicTime") ?: "MusicTime"
@@ -574,6 +682,8 @@ class LocalStore(context: Context) {
         if (root.has("play_mode")) ed.putInt("play_mode", root.getInt("play_mode"))
         if (root.has("total_play_sec")) ed.putLong("total_play_sec", root.getLong("total_play_sec"))
         if (root.has("app_open_sec")) ed.putLong("app_open_sec", root.getLong("app_open_sec"))
+        if (root.has("total_play_sec")) memTotalPlaySec = maxOf(memTotalPlaySec, root.getLong("total_play_sec"))
+        if (root.has("app_open_sec")) memAppOpenSec = maxOf(memAppOpenSec, root.getLong("app_open_sec"))
 
         root.optJSONObject("playlists")?.let { plObj ->
             PlaylistTag.values().forEach { tag ->
@@ -608,7 +718,8 @@ class LocalStore(context: Context) {
         root.optJSONArray("recent_ids")?.let { arr ->
             ed.putString("recent_ids", arr.toString())
         }
-        ed.apply()
+        ed.commit()
+        flushStatsNow()
     }
 
     private fun saveStringList(key: String, list: List<String>) {

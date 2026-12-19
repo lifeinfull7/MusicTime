@@ -163,5 +163,13 @@
     <string name="batch_done_added">%1$d곡을 %2$s에 추가함</string>
     <string name="batch_done_removed">%1$d곡 제거됨</string>
     <string name="follow_sys_vol_label">시스템 볼륨 따르기</string>
-    <string name="follow_sys_vol_sub">끄기: 기기 볼륨을 조절해도 앱 출력 음량을 일정하게 유지</string>
+    <string name="follow_sys_vol_sub">켜기: 기기 볼륨키와 실시간 동기화(잡음 없음). 끄기: 독립 볼륨 및 자동 보정</string>
+    <string name="notif_close">닫기</string>
+    <string name="sys_volume_format">시스템 볼륨: %1$d%%</string>
+    <string name="stat_today_label">오늘 재생</string>
+    <string name="history_stats_title">청취 시간 기록</string>
+    <string name="history_empty">일별 청취 기록이 아직 없습니다.</string>
+    <string name="crash_dialog_title">최근 충돌 로그</string>
+    <string name="copy_log">로그 복사</string>
+    <string name="copied_toast">클립보드에 복사됨</string>
 </resources>

@@ -9,9 +9,10 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.media.AudioManager
 import android.content.pm.ServiceInfo
+import android.database.ContentObserver
 import android.graphics.Bitmap
+import android.media.AudioManager
 import android.media.audiofx.BassBoost
 import android.media.audiofx.Equalizer
 import android.media.audiofx.LoudnessEnhancer
@@ -22,6 +23,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.provider.Settings
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
@@ -69,7 +71,9 @@ class MusicPlaybackService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var loudnessEnhancer: LoudnessEnhancer? = null
     var equalizer: Equalizer? = null
+        private set
     var bassBoost: BassBoost? = null
+        private set
 
     private val mutableQueue = mutableListOf<Track>()
     val queue: List<Track> get() = mutableQueue.toList()
@@ -85,16 +89,11 @@ class MusicPlaybackService : Service() {
         private set
     var followSystemVolume: Boolean = true
         private set
-    private var anchorSystemVolume: Int = -1
-    private var audioManager: AudioManager? = null
 
-    private val systemVolumeReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            if (!followSystemVolume && ::player.isInitialized) {
-                applyEffectiveVolume()
-            }
-        }
-    }
+    private var anchorSystemVolume: Int = -1
+    private var lastObservedSysVolume: Int = -1
+    private var audioManager: AudioManager? = null
+    private var isForegroundStarted: Boolean = false
 
     // A-B Loop state
     var abStartMs: Long = -1L
@@ -107,20 +106,50 @@ class MusicPlaybackService : Service() {
     var onPlaylistChangedListener: ((PlaylistTag, String, Boolean) -> Unit)? = null
     var onPlayStateChangedListener: ((Boolean) -> Unit)? = null
     var onQueueChangedListener: (() -> Unit)? = null
+    var onSystemVolumeChangedListener: ((Int, Int) -> Unit)? = null
+    var onServiceStoppedListener: (() -> Unit)? = null
 
     private var fadeRunnable: Runnable? = null
 
+    private fun handleSystemVolumeChanged() {
+        val am = audioManager ?: return
+        val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        if (cur != lastObservedSysVolume) {
+            lastObservedSysVolume = cur
+            if (!followSystemVolume && ::player.isInitialized) {
+                applyEffectiveVolume()
+            }
+            onSystemVolumeChangedListener?.invoke(cur, max)
+        }
+    }
+
+    private val systemVolumeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            handleSystemVolumeChanged()
+        }
+    }
+
+    private val volumeContentObserver = object : ContentObserver(mainHandler) {
+        override fun onChange(selfChange: Boolean) {
+            handleSystemVolumeChanged()
+        }
+    }
+
+    // 1-second background playback timer & stats persistence
     private val progressPushRunnable = object : Runnable {
         override fun run() {
             if (::player.isInitialized && player.isPlaying) {
                 val pos = player.currentPosition.coerceAtLeast(0L)
                 store.lastTrackPosMs = pos
+                store.addPlaySecond()
                 updatePlaybackState()
                 mainHandler.postDelayed(this, 1000L)
             }
         }
     }
 
+    // Fast 150ms A-B loop, tail-only silence skip, and volume poll fallback
     private val abCheckRunnable = object : Runnable {
         override fun run() {
             if (::player.isInitialized && player.isPlaying) {
@@ -133,6 +162,7 @@ class MusicPlaybackService : Service() {
                 if (player.skipSilenceEnabled != inTail) {
                     player.skipSilenceEnabled = inTail
                 }
+                handleSystemVolumeChanged()
             }
             mainHandler.postDelayed(this, 150L)
         }
@@ -145,22 +175,36 @@ class MusicPlaybackService : Service() {
         allowMixPlayback = store.allowMixPlayback
         useAntiDuckChannel = store.antiDuckEnabled
         followSystemVolume = store.followSystemVolume
+
         audioManager = getSystemService(AUDIO_SERVICE) as? AudioManager
-        anchorSystemVolume = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: -1
+        val initSys = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: -1
+        anchorSystemVolume = initSys
+        lastObservedSysVolume = initSys
+
         runCatching {
             val f = IntentFilter("android.media.VOLUME_CHANGED_ACTION")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                registerReceiver(systemVolumeReceiver, f, RECEIVER_NOT_EXPORTED)
+                registerReceiver(systemVolumeReceiver, f, RECEIVER_EXPORTED)
             } else {
                 registerReceiver(systemVolumeReceiver, f)
             }
         }
+        runCatching {
+            contentResolver.registerContentObserver(
+                Settings.System.CONTENT_URI,
+                true,
+                volumeContentObserver
+            )
+        }
+
         createNotificationChannel()
 
-        val pm = getSystemService(POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MusicTime::PlaybackWakeLock")
+        val pm = getSystemService(POWER_SERVICE) as? PowerManager
+        wakeLock = runCatching {
+            pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MusicTime::PlaybackWakeLock")
+        }.getOrNull()
 
-        mediaSession = MediaSessionCompat(this, "MusicTimeSession").apply {
+        mediaSession = MediaSessionCompat(this, "MusicTimeSession", null, null).apply {
             setCallback(object : MediaSessionCompat.Callback() {
                 override fun onPlay() {
                     if (currentTrack != null) playWithOptionalFade()
@@ -183,6 +227,10 @@ class MusicPlaybackService : Service() {
                     updatePlaybackState()
                 }
 
+                override fun onStop() {
+                    stopPlaybackAndClose()
+                }
+
                 override fun onCustomAction(action: String?, extras: Bundle?) {
                     when (action) {
                         ACTION_LIKE -> toggleTagFromService(PlaylistTag.LIKE)
@@ -191,6 +239,7 @@ class MusicPlaybackService : Service() {
                         ACTION_PIANO -> toggleTagFromService(PlaylistTag.PIANO)
                         ACTION_JOY -> toggleTagFromService(PlaylistTag.JOY)
                         ACTION_LYRIC -> toggleDesktopLyric()
+                        ACTION_STOP -> stopPlaybackAndClose()
                     }
                 }
             })
@@ -203,7 +252,7 @@ class MusicPlaybackService : Service() {
             playbackParameters = PlaybackParameters(store.playbackSpeed, store.playbackPitch)
             addListener(object : Player.Listener {
                 override fun onAudioSessionIdChanged(audioSessionId: Int) {
-                    attachAudioEffects(audioSessionId)
+                    onSessionChanged(audioSessionId)
                 }
 
                 override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -225,32 +274,46 @@ class MusicPlaybackService : Service() {
 
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
                     updatePlaybackState()
+                    if (isPlaying) {
+                        ensureForegroundSafe()
+                    } else {
+                        store.flushStatsNow()
+                    }
                     refreshNotification()
                     updateWidget()
                     onPlayStateChangedListener?.invoke(isPlaying)
                     mainHandler.removeCallbacks(progressPushRunnable)
                     if (isPlaying) {
                         mainHandler.postDelayed(progressPushRunnable, 1000L)
-                        if (wakeLock?.isHeld == false) wakeLock?.acquire(24 * 60 * 60 * 1000L)
+                        runCatching {
+                            if (wakeLock?.isHeld == false) wakeLock?.acquire(24 * 60 * 60 * 1000L)
+                        }
                     }
                 }
             })
         }
 
         applyPlayMode(store.playMode)
-        attachAudioEffects(player.audioSessionId)
+        applyEffectiveVolume()
         updateMediaMetadata()
         updatePlaybackState()
         updateWidget()
         mainHandler.post(abCheckRunnable)
 
-        val notif = buildMediaNotification()
-        val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-        } else {
-            0
+        ensureForegroundSafe()
+    }
+
+    private fun ensureForegroundSafe() {
+        runCatching {
+            val notif = buildMediaNotification()
+            val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            } else {
+                0
+            }
+            ServiceCompat.startForeground(this, NOTIFY_ID, notif, fgType)
+            isForegroundStarted = true
         }
-        ServiceCompat.startForeground(this, NOTIFY_ID, notif, fgType)
     }
 
     private fun buildAudioAttributes(antiDuck: Boolean): AudioAttributes {
@@ -261,10 +324,26 @@ class MusicPlaybackService : Service() {
             .build()
     }
 
+    fun getSystemVolumePair(): Pair<Int, Int> {
+        val am = audioManager ?: return 10 to 15
+        val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        return cur to max
+    }
+
+    fun setSystemMusicVolume(index: Int) {
+        val am = audioManager ?: return
+        val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val clamped = index.coerceIn(0, max)
+        runCatching {
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, clamped, 0)
+            lastObservedSysVolume = clamped
+        }
+    }
+
     fun setMixPlaybackEnabled(enabled: Boolean) {
         allowMixPlayback = enabled
         store.allowMixPlayback = enabled
-        // allowMixPlayback = true -> handleAudioFocus = false (不抢焦点，可与其它应用同时播放)
         player.setAudioAttributes(buildAudioAttributes(useAntiDuckChannel), !enabled)
     }
 
@@ -333,26 +412,46 @@ class MusicPlaybackService : Service() {
     }
 
     private fun computeEffectivePercent(): Int {
-        if (followSystemVolume) return currentVolumePercent
+        // In Follow System Volume mode: always output clean 100% (no DSP distortion!)
+        if (followSystemVolume) return 100
         val am = audioManager ?: return currentVolumePercent
         val curSys = am.getStreamVolume(AudioManager.STREAM_MUSIC)
-        if (curSys <= 0) return currentVolumePercent
+        if (curSys <= 0) return currentVolumePercent.coerceAtMost(100)
         val anchor = if (anchorSystemVolume > 0) anchorSystemVolume else curSys.also { anchorSystemVolume = it }
         val ratio = anchor.toFloat() / curSys.toFloat()
-        return (currentVolumePercent * ratio).toInt().coerceIn(5, 250)
+        return (currentVolumePercent * ratio).toInt().coerceIn(5, 160)
     }
 
     private fun targetBaseVolume(): Float = (computeEffectivePercent().coerceAtMost(100)) / 100f
+
+    private fun ensureLoudnessEnhancer(): LoudnessEnhancer? {
+        val sid = player.audioSessionId
+        if (sid == C.AUDIO_SESSION_ID_UNSET || sid <= 0) return null
+        if (loudnessEnhancer == null) {
+            loudnessEnhancer = runCatching { LoudnessEnhancer(sid) }.getOrNull()
+        }
+        return loudnessEnhancer
+    }
 
     private fun applyEffectiveVolume() {
         val eff = computeEffectivePercent()
         if (eff <= 100) {
             player.volume = eff / 100f
-            runCatching { loudnessEnhancer?.setTargetGain(0) }
+            // Strictly disable LoudnessEnhancer <= 100% to guarantee ZERO crackling noise!
+            runCatching {
+                loudnessEnhancer?.setTargetGain(0)
+                loudnessEnhancer?.enabled = false
+            }
         } else {
             player.volume = 1.0f
-            val extraGainMb = ((eff - 100) * 9).coerceAtMost(1500)
-            runCatching { loudnessEnhancer?.setTargetGain(extraGainMb) }
+            // Gentle gain cap (max +600mB = +6dB) to avoid digital clipping/crackling
+            val extraGainMb = ((eff - 100) * 6).coerceAtMost(600)
+            runCatching {
+                ensureLoudnessEnhancer()?.apply {
+                    enabled = true
+                    setTargetGain(extraGainMb)
+                }
+            }
         }
     }
 
@@ -372,8 +471,9 @@ class MusicPlaybackService : Service() {
 
     fun playWithOptionalFade() {
         cancelFade()
+        ensureForegroundSafe()
         if (!store.fadeTransitionEnabled) {
-            player.volume = targetBaseVolume()
+            applyEffectiveVolume()
             player.play()
             return
         }
@@ -390,6 +490,7 @@ class MusicPlaybackService : Service() {
                 if (step < totalSteps && player.isPlaying) {
                     mainHandler.postDelayed(this, 35L)
                 } else {
+                    applyEffectiveVolume()
                     fadeRunnable = null
                 }
             }
@@ -400,6 +501,7 @@ class MusicPlaybackService : Service() {
 
     fun pauseWithOptionalFade() {
         cancelFade()
+        store.flushStatsNow()
         if (!store.fadeTransitionEnabled || !player.isPlaying) {
             player.pause()
             return
@@ -416,7 +518,7 @@ class MusicPlaybackService : Service() {
                     mainHandler.postDelayed(this, 30L)
                 } else {
                     player.pause()
-                    player.volume = targetBaseVolume()
+                    applyEffectiveVolume()
                     fadeRunnable = null
                 }
             }
@@ -425,33 +527,43 @@ class MusicPlaybackService : Service() {
         mainHandler.post(r)
     }
 
+    fun getOrCreateEqualizer(): Equalizer? {
+        val sid = player.audioSessionId
+        if (sid == C.AUDIO_SESSION_ID_UNSET || sid <= 0) return null
+        if (equalizer == null) {
+            equalizer = runCatching { Equalizer(0, sid).apply { enabled = true } }.getOrNull()
+        }
+        return equalizer
+    }
+
     fun setBassStrength(strength: Int) {
         val clamped = strength.coerceIn(0, 1000).toShort()
+        val sid = player.audioSessionId
         runCatching {
-            bassBoost?.enabled = clamped > 0
+            if (clamped <= 0) {
+                bassBoost?.enabled = false
+                return
+            }
+            if (bassBoost == null && sid != C.AUDIO_SESSION_ID_UNSET && sid > 0) {
+                bassBoost = BassBoost(0, sid)
+            }
+            bassBoost?.enabled = true
             bassBoost?.setStrength(clamped)
         }
     }
 
-    private fun attachAudioEffects(sessionId: Int) {
+    private fun onSessionChanged(sessionId: Int) {
         if (sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId <= 0) return
-        runCatching {
-            loudnessEnhancer?.release()
-            loudnessEnhancer = LoudnessEnhancer(sessionId).apply { enabled = true }
-            setIndependentVolume(currentVolumePercent)
+        runCatching { loudnessEnhancer?.release() }
+        loudnessEnhancer = null
+        runCatching { equalizer?.release() }
+        equalizer = null
+        runCatching { bassBoost?.release() }
+        bassBoost = null
+        if (store.bassBoostStrength > 0) {
+            setBassStrength(store.bassBoostStrength)
         }
-        runCatching {
-            equalizer?.release()
-            equalizer = Equalizer(0, sessionId).apply { enabled = true }
-        }
-        runCatching {
-            bassBoost?.release()
-            bassBoost = BassBoost(0, sessionId).apply {
-                val saved = store.bassBoostStrength.coerceIn(0, 1000)
-                enabled = saved > 0
-                setStrength(saved.toShort())
-            }
-        }
+        applyEffectiveVolume()
     }
 
     fun playQueue(tracks: List<Track>, startIndex: Int = 0, startPositionMs: Long = 0L) {
@@ -463,8 +575,7 @@ class MusicPlaybackService : Service() {
         val items = tracks.map { MediaItem.fromUri(it.uri) }
         player.setMediaItems(items, safeIdx, startPositionMs.coerceAtLeast(0L))
         player.prepare()
-        attachAudioEffects(player.audioSessionId)
-        setIndependentVolume(currentVolumePercent)
+        applyEffectiveVolume()
         playWithOptionalFade()
         handleNewTrack(tracks[safeIdx])
         onQueueChangedListener?.invoke()
@@ -587,6 +698,30 @@ class MusicPlaybackService : Service() {
         }
     }
 
+    fun stopPlaybackAndClose() {
+        cancelFade()
+        store.flushStatsNow()
+        if (::player.isInitialized) {
+            runCatching { player.pause() }
+        }
+        if (LyricOverlayService.isShowing) {
+            runCatching { stopService(Intent(this, LyricOverlayService::class.java)) }
+        }
+        runCatching { mediaSession.isActive = false }
+        runCatching {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            isForegroundStarted = false
+        }
+        runCatching {
+            val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+            nm.cancel(NOTIFY_ID)
+        }
+        updateWidget()
+        onPlayStateChangedListener?.invoke(false)
+        onServiceStoppedListener?.invoke()
+        stopSelf()
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_PREV -> if (mutableQueue.isNotEmpty()) player.seekToPreviousMediaItem()
@@ -595,11 +730,12 @@ class MusicPlaybackService : Service() {
                 if (player.isPlaying) {
                     pauseWithOptionalFade()
                 } else if (currentTrack != null) {
+                    mediaSession.isActive = true
                     playWithOptionalFade()
                 } else {
-                    // Cold-start from widget: load cached library and resume!
                     val cached = store.loadCachedTracks()
                     if (cached.isNotEmpty()) {
+                        mediaSession.isActive = true
                         val lastId = store.lastTrackId
                         val startIdx = cached.indexOfFirst { it.id == lastId }.coerceAtLeast(0)
                         playQueue(cached, startIdx, if (startIdx > 0 || cached[0].id == lastId) store.lastTrackPosMs else 0L)
@@ -612,13 +748,9 @@ class MusicPlaybackService : Service() {
             ACTION_PIANO -> toggleTagFromService(PlaylistTag.PIANO)
             ACTION_JOY -> toggleTagFromService(PlaylistTag.JOY)
             ACTION_LYRIC -> toggleDesktopLyric()
-            ACTION_STOP -> {
-                player.pause()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-            }
+            ACTION_STOP -> stopPlaybackAndClose()
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private fun updateWidget() {
@@ -667,7 +799,8 @@ class MusicPlaybackService : Service() {
             PlaybackStateCompat.ACTION_PLAY_PAUSE or
             PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
             PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
-            PlaybackStateCompat.ACTION_SEEK_TO
+            PlaybackStateCompat.ACTION_SEEK_TO or
+            PlaybackStateCompat.ACTION_STOP
 
         val liked = currentTrack?.let { store.isInPlaylist(PlaylistTag.LIKE, it.id) } ?: false
         val heartIcon = if (liked) R.drawable.ic_heart_filled else R.drawable.ic_heart_outline
@@ -684,9 +817,9 @@ class MusicPlaybackService : Service() {
             )
             .addCustomAction(
                 PlaybackStateCompat.CustomAction.Builder(
-                    ACTION_LYRIC,
-                    getString(R.string.tile_label),
-                    R.drawable.ic_lyric_note
+                    ACTION_STOP,
+                    getString(R.string.notif_close),
+                    R.drawable.ic_close
                 ).build()
             )
 
@@ -694,8 +827,11 @@ class MusicPlaybackService : Service() {
     }
 
     fun refreshNotification() {
-        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIFY_ID, buildMediaNotification())
+        if (!mediaSession.isActive) return
+        runCatching {
+            val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIFY_ID, buildMediaNotification())
+        }
     }
 
     private fun actionPendingIntent(action: String, code: Int): PendingIntent {
@@ -731,6 +867,7 @@ class MusicPlaybackService : Service() {
             .setContentTitle(title)
             .setContentText(artist)
             .setContentIntent(openIntent)
+            .setDeleteIntent(actionPendingIntent(ACTION_STOP, 6))
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
             .setOngoing(isPlaying)
@@ -740,7 +877,7 @@ class MusicPlaybackService : Service() {
             .addAction(playIcon, if (isPlaying) "Pause" else "Play", actionPendingIntent(ACTION_TOGGLE, 2))
             .addAction(R.drawable.ic_skip_next, "Next", actionPendingIntent(ACTION_NEXT, 3))
             .addAction(heartIcon, getString(R.string.pl_like), actionPendingIntent(ACTION_LIKE, 4))
-            .addAction(R.drawable.ic_lyric_note, getString(R.string.tile_label), actionPendingIntent(ACTION_LYRIC, 5))
+            .addAction(R.drawable.ic_close, getString(R.string.notif_close), actionPendingIntent(ACTION_STOP, 5))
             .setStyle(mediaStyle)
             .build()
     }
@@ -759,17 +896,21 @@ class MusicPlaybackService : Service() {
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onDestroy() {
+        store.flushStatsNow()
         runCatching { unregisterReceiver(systemVolumeReceiver) }
+        runCatching { contentResolver.unregisterContentObserver(volumeContentObserver) }
         cancelFade()
         mainHandler.removeCallbacks(progressPushRunnable)
         mainHandler.removeCallbacks(abCheckRunnable)
-        wakeLock?.let { if (it.isHeld) it.release() }
+        runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
         runCatching { loudnessEnhancer?.release() }
         runCatching { equalizer?.release() }
         runCatching { bassBoost?.release() }
-        mediaSession.isActive = false
-        mediaSession.release()
-        player.release()
+        runCatching {
+            mediaSession.isActive = false
+            mediaSession.release()
+        }
+        runCatching { player.release() }
         super.onDestroy()
     }
 }
