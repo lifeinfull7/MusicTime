@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 
 data class Track(
     val id: String,
@@ -12,10 +13,17 @@ data class Track(
     val album: String,
     val folderName: String,
     val uriString: String,
-    val durationMs: Long
+    val durationMs: Long,
+    val filePath: String = ""
 ) {
     val uri: Uri get() = Uri.parse(uriString)
 }
+
+data class CustomPlaylist(
+    val id: String,
+    val name: String,
+    val icon: String
+)
 
 enum class PlaylistTag(val key: String, val icon: String, val labelResId: Int) {
     LIKE("LIKE", "♥️", R.string.pl_like),
@@ -49,49 +57,42 @@ data class ThemePreset(
 
 object MusicThemes {
     val PRESETS = listOf(
-        // 0: 暖阳桃 (仿 Lark Player 文件夹页暖色调)
         ThemePreset(
             0, R.string.theme_peach,
             0xFFFDF1E8.toInt(), 0xFFD9F7FA.toInt(), 0xFFC8EEFF.toInt(),
             0xFFFF7A45.toInt(), 0xFFFF9A62.toInt(), 0xFFE3F7FA.toInt(),
             0xFF1F2329.toInt(), 0xFF6B7280.toInt(), false
         ),
-        // 1: 青空冰 (仿 Lark Player 播放页浅蓝)
         ThemePreset(
             1, R.string.theme_sky,
             0xFFEAF7FA.toInt(), 0xFFD2F3F8.toInt(), 0xFFEAF8FD.toInt(),
             0xFF0A3264.toInt(), 0xFF1A73E8.toInt(), 0xFFD5F1F8.toInt(),
             0xFF0E2540.toInt(), 0xFF53708F.toInt(), false
         ),
-        // 2: 极光紫
         ThemePreset(
             2, R.string.theme_aurora,
             0xFFF4EFFC.toInt(), 0xFFEBE2FB.toInt(), 0xFFDFE8FF.toInt(),
             0xFF6A11CB.toInt(), 0xFF2575FC.toInt(), 0xFFE5DCFA.toInt(),
             0xFF1D1833.toInt(), 0xFF665D82.toInt(), false
         ),
-        // 3: 樱花粉
         ThemePreset(
             3, R.string.theme_sakura,
             0xFFFFF0F4.toInt(), 0xFFFFE1EA.toInt(), 0xFFFFF3E8.toInt(),
             0xFFFF5E7E.toInt(), 0xFFFF92A5.toInt(), 0xFFFFE0EA.toInt(),
             0xFF331822.toInt(), 0xFF825A69.toInt(), false
         ),
-        // 4: 翠绿林
         ThemePreset(
             4, R.string.theme_forest,
             0xFFEEFBF5.toInt(), 0xFFDCF6EB.toInt(), 0xFFEAFCEB.toInt(),
             0xFF11998E.toInt(), 0xFF38C97E.toInt(), 0xFFD8F3E8.toInt(),
             0xFF123026.toInt(), 0xFF4F7568.toInt(), false
         ),
-        // 5: 深海靛
         ThemePreset(
             5, R.string.theme_ocean,
             0xFF0F1B2D.toInt(), 0xFF0D213F.toInt(), 0xFF16325C.toInt(),
             0xFF4A90E2.toInt(), 0xFF6AC6FF.toInt(), 0xFF182B47.toInt(),
             0xFFF3F6FA.toInt(), 0xFFA2B3C8.toInt(), true
         ),
-        // 6: 鎏金黑
         ThemePreset(
             6, R.string.theme_gold,
             0xFF18181B.toInt(), 0xFF1F1F24.toInt(), 0xFF2B2820.toInt(),
@@ -128,7 +129,7 @@ class LocalStore(context: Context) {
         get() = prefs.getInt("bass_boost", 0)
         set(v) = prefs.edit().putInt("bass_boost", v).apply()
 
-    var playMode: Int // 0=列表循环, 1=单曲循环, 2=随机
+    var playMode: Int
         get() = prefs.getInt("play_mode", 0)
         set(v) = prefs.edit().putInt("play_mode", v).apply()
 
@@ -195,10 +196,84 @@ class LocalStore(context: Context) {
         return added
     }
 
+    // --- Custom Playlists ---
+    fun getCustomPlaylists(): List<CustomPlaylist> {
+        val raw = prefs.getString("custom_playlists", null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            List(arr.length()) { i ->
+                val o = arr.getJSONObject(i)
+                CustomPlaylist(
+                    id = o.getString("id"),
+                    name = o.getString("name"),
+                    icon = o.optString("icon", "🎵")
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun saveCustomPlaylists(list: List<CustomPlaylist>) {
+        val arr = JSONArray()
+        list.forEach { cp ->
+            arr.put(JSONObject().apply {
+                put("id", cp.id)
+                put("name", cp.name)
+                put("icon", cp.icon)
+            })
+        }
+        prefs.edit().putString("custom_playlists", arr.toString()).apply()
+    }
+
+    fun createCustomPlaylist(name: String, icon: String): CustomPlaylist {
+        val cp = CustomPlaylist("cpl_${UUID.randomUUID().toString().take(8)}", name.trim(), icon)
+        val list = getCustomPlaylists().toMutableList()
+        list.add(cp)
+        saveCustomPlaylists(list)
+        return cp
+    }
+
+    fun renameCustomPlaylist(playlistId: String, newName: String, newIcon: String) {
+        val list = getCustomPlaylists().map {
+            if (it.id == playlistId) it.copy(name = newName.trim(), icon = newIcon) else it
+        }
+        saveCustomPlaylists(list)
+    }
+
+    fun deleteCustomPlaylist(playlistId: String) {
+        val list = getCustomPlaylists().filterNot { it.id == playlistId }
+        saveCustomPlaylists(list)
+        prefs.edit().remove("cpl_tracks_$playlistId").apply()
+    }
+
+    fun getCustomPlaylistTrackIds(playlistId: String): Set<String> {
+        return loadStringList("cpl_tracks_$playlistId").toSet()
+    }
+
+    fun isInCustomPlaylist(playlistId: String, trackId: String): Boolean {
+        return getCustomPlaylistTrackIds(playlistId).contains(trackId)
+    }
+
+    fun toggleCustomPlaylistTrack(playlistId: String, trackId: String): Boolean {
+        val current = getCustomPlaylistTrackIds(playlistId).toMutableList()
+        val added = if (current.contains(trackId)) {
+            current.remove(trackId)
+            false
+        } else {
+            current.add(trackId)
+            true
+        }
+        saveStringList("cpl_tracks_$playlistId", current)
+        return added
+    }
+
     fun addFolderUri(uri: String) {
         val list = getImportedFolders().toMutableSet()
         list.add(uri)
         saveStringList("imported_folders", list.toList())
+    }
+
+    fun clearImportedFolders() {
+        saveStringList("imported_folders", emptyList())
     }
 
     fun getImportedFolders(): List<String> = loadStringList("imported_folders")
@@ -228,6 +303,19 @@ class LocalStore(context: Context) {
             playlistsObj.put(tag.key, JSONArray(getPlaylistIds(tag).toList()))
         }
         root.put("playlists", playlistsObj)
+
+        val customArr = JSONArray()
+        val customTracksObj = JSONObject()
+        getCustomPlaylists().forEach { cp ->
+            customArr.put(JSONObject().apply {
+                put("id", cp.id)
+                put("name", cp.name)
+                put("icon", cp.icon)
+            })
+            customTracksObj.put(cp.id, JSONArray(getCustomPlaylistTrackIds(cp.id).toList()))
+        }
+        root.put("custom_playlists", customArr)
+        root.put("custom_playlist_tracks", customTracksObj)
 
         val countsObj = JSONObject()
         val lyricsObj = JSONObject()
@@ -259,6 +347,16 @@ class LocalStore(context: Context) {
                 plObj.optJSONArray(tag.key)?.let { arr ->
                     val list = MutableList(arr.length()) { i -> arr.getString(i) }
                     ed.putString("pl_${tag.key}", JSONArray(list).toString())
+                }
+            }
+        }
+        root.optJSONArray("custom_playlists")?.let { arr ->
+            ed.putString("custom_playlists", arr.toString())
+        }
+        root.optJSONObject("custom_playlist_tracks")?.let { obj ->
+            obj.keys().forEach { id ->
+                obj.optJSONArray(id)?.let { arr ->
+                    ed.putString("cpl_tracks_$id", arr.toString())
                 }
             }
         }
