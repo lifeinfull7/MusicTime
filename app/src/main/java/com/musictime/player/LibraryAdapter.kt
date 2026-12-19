@@ -17,6 +17,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.RecyclerView
 import kotlin.math.abs
 
@@ -123,11 +124,51 @@ class LibraryAdapter(
     private var theme: ThemePreset = MusicThemes.PRESETS.first()
     private var scaleMode: Int = 1
 
+    private fun itemStableKey(item: LibraryItem): String = when (item) {
+        is LibraryItem.Header -> "H"
+        is LibraryItem.FolderCard -> "F:${item.key}:${item.isTreeNode}"
+        is LibraryItem.PlaylistCard -> "P:${item.id}"
+        is LibraryItem.ArtistCard -> "AR:${item.artistName}"
+        is LibraryItem.AlbumCard -> "AL:${item.albumName}"
+        is LibraryItem.TrackRow -> "T:${item.track.id}"
+        is LibraryItem.EmptyHint -> "E"
+    }
+
+    private fun itemContentEquals(a: LibraryItem, b: LibraryItem): Boolean {
+        if (a.javaClass != b.javaClass) return false
+        return when (a) {
+            is LibraryItem.Header -> {
+                val bh = b as LibraryItem.Header
+                a.title == bh.title &&
+                    a.secondaryActionText == bh.secondaryActionText &&
+                    a.actionText == bh.actionText
+            }
+            else -> a == b
+        }
+    }
+
     fun submit(newItems: List<LibraryItem>, newTheme: ThemePreset, newScaleMode: Int) {
-        items = newItems
+        val styleChanged = (theme.id != newTheme.id) || (scaleMode != newScaleMode)
         theme = newTheme
         scaleMode = newScaleMode
-        notifyDataSetChanged()
+        if (styleChanged || items.isEmpty() || newItems.isEmpty()) {
+            items = newItems
+            notifyDataSetChanged()
+            return
+        }
+        val oldList = items
+        val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
+            override fun getOldListSize(): Int = oldList.size
+            override fun getNewListSize(): Int = newItems.size
+            override fun areItemsTheSame(oldPos: Int, newPos: Int): Boolean {
+                return itemStableKey(oldList[oldPos]) == itemStableKey(newItems[newPos])
+            }
+            override fun areContentsTheSame(oldPos: Int, newPos: Int): Boolean {
+                return itemContentEquals(oldList[oldPos], newItems[newPos])
+            }
+        })
+        items = newItems
+        diff.dispatchUpdatesTo(this)
     }
 
     fun isTwoColumnItem(position: Int): Boolean {

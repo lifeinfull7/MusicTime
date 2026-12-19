@@ -215,8 +215,6 @@ class MainActivity : AppCompatActivity() {
     private var lyricExportTargetTrack: Track? = null
 
     inner class TabPageHolder(val tabIndex: Int) {
-        val scrollStates = HashMap<String, android.os.Parcelable?>()
-
         val root = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = ViewGroup.LayoutParams(
@@ -243,107 +241,146 @@ class MainActivity : AppCompatActivity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, scaledSp(16f))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        var renderedQueue: List<Track> = emptyList()
-        val adapter = LibraryAdapter(
-            context = this@MainActivity,
-            onFolderClick = { card ->
-                if (isSelectionMode && selectionKind == "FOLDER") {
-                    toggleGroupSelection("FOLDER", card.key)
-                } else if (!isSelectionMode) {
-                    saveCurrentScrollState(currentScrollKeyForTab(TAB_FOLDERS))
-                    selectedFolderPath = card.key
-                    renderTab(TAB_FOLDERS, resetScrollToTop = true)
-                }
-            },
-            onFolderLongClick = { card ->
-                enterGroupSelectionMode("FOLDER", card.key)
-            },
-            onPlaylistClick = { card ->
-                if (card.isCreateAction) {
-                    showCreateOrEditPlaylistDialog(null)
-                } else {
-                    saveCurrentScrollState(currentScrollKeyForTab(TAB_PLAYLISTS))
-                    selectedPlaylistId = card.id
-                    selectedPlaylistIsCustom = card.isCustom
-                    renderTab(TAB_PLAYLISTS, resetScrollToTop = true)
-                }
-            },
-            onPlaylistMenuClick = { card -> showCustomPlaylistMenu(card) },
-            onArtistClick = { artist ->
-                if (isSelectionMode && selectionKind == "ARTIST") {
-                    toggleGroupSelection("ARTIST", artist)
-                } else if (!isSelectionMode) {
-                    saveCurrentScrollState(currentScrollKeyForTab(TAB_ARTISTS))
-                    selectedArtist = artist
-                    renderTab(TAB_ARTISTS, resetScrollToTop = true)
-                }
-            },
-            onArtistLongClick = { artist ->
-                enterGroupSelectionMode("ARTIST", artist)
-            },
-            onAlbumClick = { album ->
-                if (isSelectionMode && selectionKind == "ALBUM") {
-                    toggleGroupSelection("ALBUM", album)
-                } else if (!isSelectionMode) {
-                    saveCurrentScrollState(currentScrollKeyForTab(TAB_ALBUMS))
-                    selectedAlbum = album
-                    renderTab(TAB_ALBUMS, resetScrollToTop = true)
-                }
-            },
-            onAlbumLongClick = { album ->
-                enterGroupSelectionMode("ALBUM", album)
-            },
-            canClick = { canAcceptCardClick() },
-            onTrackClick = { track, queueIdx ->
-                if (isSelectionMode) {
-                    toggleTrackSelection(track.id)
-                } else if (renderedQueue.isNotEmpty() && queueIdx in renderedQueue.indices) {
-                    musicService?.playQueue(renderedQueue, queueIdx)
-                    syncCurrentTrackUi(track)
-                    renderAllTabs(preserveScroll = true)
-                }
-            },
-            onTrackLongClick = { track ->
-                enterSelectionMode(track.id)
-            },
-            onTrackMenuClick = { track -> showTrackQuickTagDialog(track) }
-        )
-        val gridManager = GridLayoutManager(this@MainActivity, 2).apply {
-            spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
-                override fun getSpanSize(position: Int): Int {
-                    return if (adapter.isTwoColumnItem(position)) 1 else 2
-                }
-            }
-        }
-        val recycler = RecyclerView(this@MainActivity).apply {
-            layoutManager = gridManager
-            adapter = this@TabPageHolder.adapter
-            setPadding(dp(10), dp(2), dp(4), dp(12))
-            clipToPadding = false
-            itemAnimator = null
+        val swipeHost = DirectionalSwipeHost(this@MainActivity).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
 
-        fun saveCurrentScrollState(key: String) {
-            scrollStates[key] = gridManager.onSaveInstanceState()
+        inner class LayerView(val key: String) {
+            val adapter = LibraryAdapter(
+                context = this@MainActivity,
+                onFolderClick = { card ->
+                    if (isSelectionMode && selectionKind == "FOLDER") {
+                        toggleGroupSelection("FOLDER", card.key)
+                    } else if (!isSelectionMode) {
+                        selectedFolderPath = card.key
+                        renderTab(TAB_FOLDERS, resetScrollToTop = true)
+                    }
+                },
+                onFolderLongClick = { card ->
+                    enterGroupSelectionMode("FOLDER", card.key)
+                },
+                onPlaylistClick = { card ->
+                    if (card.isCreateAction) {
+                        showCreateOrEditPlaylistDialog(null)
+                    } else {
+                        selectedPlaylistId = card.id
+                        selectedPlaylistIsCustom = card.isCustom
+                        renderTab(TAB_PLAYLISTS, resetScrollToTop = true)
+                    }
+                },
+                onPlaylistMenuClick = { card -> showCustomPlaylistMenu(card) },
+                onArtistClick = { artist ->
+                    if (isSelectionMode && selectionKind == "ARTIST") {
+                        toggleGroupSelection("ARTIST", artist)
+                    } else if (!isSelectionMode) {
+                        selectedArtist = artist
+                        renderTab(TAB_ARTISTS, resetScrollToTop = true)
+                    }
+                },
+                onArtistLongClick = { artist ->
+                    enterGroupSelectionMode("ARTIST", artist)
+                },
+                onAlbumClick = { album ->
+                    if (isSelectionMode && selectionKind == "ALBUM") {
+                        toggleGroupSelection("ALBUM", album)
+                    } else if (!isSelectionMode) {
+                        selectedAlbum = album
+                        renderTab(TAB_ALBUMS, resetScrollToTop = true)
+                    }
+                },
+                onAlbumLongClick = { album ->
+                    enterGroupSelectionMode("ALBUM", album)
+                },
+                canClick = { canAcceptCardClick() },
+                onTrackClick = { track, queueIdx ->
+                    if (isSelectionMode) {
+                        toggleTrackSelection(track.id)
+                    } else if (renderedQueue.isNotEmpty() && queueIdx in renderedQueue.indices) {
+                        musicService?.playQueue(renderedQueue, queueIdx)
+                        syncCurrentTrackUi(track)
+                        renderAllTabs(preserveScroll = true)
+                    }
+                },
+                onTrackLongClick = { track ->
+                    enterSelectionMode(track.id)
+                },
+                onTrackMenuClick = { track -> showTrackQuickTagDialog(track) }
+            )
+            val gridManager = GridLayoutManager(this@MainActivity, 2).apply {
+                spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
+                    override fun getSpanSize(position: Int): Int {
+                        return if (adapter.isTwoColumnItem(position)) 1 else 2
+                    }
+                }
+            }
+            val recycler = RecyclerView(this@MainActivity).apply {
+                layoutManager = gridManager
+                adapter = this@LayerView.adapter
+                setPadding(dp(10), dp(2), dp(4), dp(12))
+                clipToPadding = false
+                itemAnimator = null
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            }
         }
 
-        fun restoreScrollState(key: String) {
-            val saved = scrollStates[key] ?: return
-            recycler.stopScroll()
-            gridManager.onRestoreInstanceState(saved)
+        private val layerMap = LinkedHashMap<String, LayerView>()
+        private var activeKey: String = "ROOT"
+        var renderedQueue: List<Track> = emptyList()
+
+        private fun getOrCreateLayer(key: String): LayerView {
+            return layerMap.getOrPut(key) {
+                LayerView(key).also { lv ->
+                    lv.recycler.visibility = View.GONE
+                    swipeHost.addView(lv.recycler)
+                }
+            }
         }
+
+        fun switchToLayer(targetKey: String, dropKey: String? = null) {
+            if (dropKey != null && dropKey != targetKey) {
+                layerMap.remove(dropKey)?.let { old ->
+                    swipeHost.removeView(old.recycler)
+                }
+            }
+            val target = getOrCreateLayer(targetKey)
+            for ((k, lv) in layerMap) {
+                lv.recycler.visibility = if (k == targetKey) View.VISIBLE else View.GONE
+            }
+            activeKey = targetKey
+            // Keep cache lean (retain current root + active hierarchy)
+            if (layerMap.size > 10) {
+                val rootPrefix = "ROOT"
+                val iter = layerMap.entries.iterator()
+                while (iter.hasNext() && layerMap.size > 10) {
+                    val e = iter.next()
+                    if (e.key != activeKey && !e.key.startsWith(rootPrefix)) {
+                        swipeHost.removeView(e.value.recycler)
+                        iter.remove()
+                    }
+                }
+            }
+        }
+
+        fun clearAllLayers() {
+            for (lv in layerMap.values) {
+                swipeHost.removeView(lv.recycler)
+            }
+            layerMap.clear()
+        }
+
+        val adapter: LibraryAdapter get() = getOrCreateLayer(activeKey).adapter
+        val gridManager: GridLayoutManager get() = getOrCreateLayer(activeKey).gridManager
+        val recycler: RecyclerView get() = getOrCreateLayer(activeKey).recycler
 
         init {
             subBackBar.addView(subBackBtn)
             subBackBar.addView(subBackTitle)
             root.addView(subBackBar)
-            val swipeHost = DirectionalSwipeHost(this@MainActivity).apply {
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-            }
-            recycler.layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-            swipeHost.addView(recycler)
             root.addView(swipeHost)
+            switchToLayer(currentScrollKeyForTab(tabIndex))
         }
     }
 
@@ -1261,11 +1298,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun stepBackInTab(tabIndex: Int) {
+        val leavingKey = currentScrollKeyForTab(tabIndex)
         when (tabIndex) {
             TAB_PLAYLISTS -> {
                 selectedPlaylistId = null
                 selectedPlaylistIsCustom = false
-                renderTab(TAB_PLAYLISTS, restoreSavedScroll = true)
+                renderTab(TAB_PLAYLISTS, dropLayerKey = leavingKey)
             }
             TAB_FOLDERS -> {
                 val cur = selectedFolderPath
@@ -1274,15 +1312,15 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     selectedFolderPath = null
                 }
-                renderTab(TAB_FOLDERS, restoreSavedScroll = true)
+                renderTab(TAB_FOLDERS, dropLayerKey = leavingKey)
             }
             TAB_ARTISTS -> {
                 selectedArtist = null
-                renderTab(TAB_ARTISTS, restoreSavedScroll = true)
+                renderTab(TAB_ARTISTS, dropLayerKey = leavingKey)
             }
             TAB_ALBUMS -> {
                 selectedAlbum = null
-                renderTab(TAB_ALBUMS, restoreSavedScroll = true)
+                renderTab(TAB_ALBUMS, dropLayerKey = leavingKey)
             }
         }
         updateBatchBarVisibility()
@@ -2635,6 +2673,7 @@ class MainActivity : AppCompatActivity() {
     private fun toggleFolderViewMode() {
         store.folderViewMode = if (store.folderViewMode == 0) 1 else 0
         selectedFolderPath = null
+        pageHolders[TAB_FOLDERS]?.clearAllLayers()
         renderTab(TAB_FOLDERS, resetScrollToTop = true)
         val msg = getString(if (store.folderViewMode == 0) R.string.folder_mode_tree else R.string.folder_mode_flat)
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
@@ -3603,21 +3642,16 @@ class MainActivity : AppCompatActivity() {
     private fun renderTab(
         tabIndex: Int,
         resetScrollToTop: Boolean = false,
-        restoreSavedScroll: Boolean = false,
-        preserveCurrentScroll: Boolean = false
+        preserveCurrentScroll: Boolean = false,
+        dropLayerKey: String? = null
     ) {
         val page = pageHolders[tabIndex] ?: return
         val t = theme()
         page.subBackBtn.setColorFilter(t.textPrimary)
         page.subBackTitle.setTextColor(t.textPrimary)
 
-        val preservedPos = if (preserveCurrentScroll) {
-            val pos = page.gridManager.findFirstVisibleItemPosition()
-            if (pos != RecyclerView.NO_POSITION) {
-                val c = page.gridManager.findViewByPosition(pos)
-                pos to (if (c != null) c.top - page.recycler.paddingTop else 0)
-            } else null
-        } else null
+        val targetKey = currentScrollKeyForTab(tabIndex)
+        page.switchToLayer(targetKey, dropKey = dropLayerKey)
 
         when (tabIndex) {
             TAB_SONGS -> renderSongsTab(page, t)
@@ -3627,10 +3661,9 @@ class MainActivity : AppCompatActivity() {
             TAB_ALBUMS -> renderAlbumsTab(page, t)
         }
 
-        when {
-            restoreSavedScroll -> page.restoreScrollState(currentScrollKeyForTab(tabIndex))
-            resetScrollToTop -> { page.recycler.stopScroll(); page.gridManager.scrollToPositionWithOffset(0, 0) }
-            preservedPos != null -> { page.recycler.stopScroll(); page.gridManager.scrollToPositionWithOffset(preservedPos.first, preservedPos.second) }
+        if (resetScrollToTop) {
+            page.recycler.stopScroll()
+            page.gridManager.scrollToPositionWithOffset(0, 0)
         }
     }
 
@@ -4041,6 +4074,12 @@ class MainActivity : AppCompatActivity() {
                     store.renameCustomPlaylist(existing.id, name, chosenIcon)
                 }
                 renderTab(TAB_PLAYLISTS, preserveCurrentScroll = true)
+                if (existing == null && selectedPlaylistId == null) {
+                    pageHolders[TAB_PLAYLISTS]?.let { p ->
+                        val lastIdx = (p.adapter.itemCount - 1).coerceAtLeast(0)
+                        p.recycler.post { p.recycler.scrollToPosition(lastIdx) }
+                    }
+                }
             }
             .setNegativeButton(getString(R.string.cancel), null)
             .show()
