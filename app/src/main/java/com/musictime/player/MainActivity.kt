@@ -384,6 +384,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+        val isPoppingBack = dropLayerKey != null
+        if (isPoppingBack) {
+            page.subBackBar.visibility = if (hasSubStateInTab(tabIndex)) View.VISIBLE else View.GONE
+            return
+        }
     private fun currentScrollKeyForTab(tabIndex: Int): String = when (tabIndex) {
         TAB_PLAYLISTS -> if (selectedPlaylistId == null) "ROOT" else "PL:$selectedPlaylistId"
         TAB_FOLDERS -> if (selectedFolderPath.isNullOrEmpty()) "ROOT_${store.folderViewMode}" else "DIR:$selectedFolderPath"
