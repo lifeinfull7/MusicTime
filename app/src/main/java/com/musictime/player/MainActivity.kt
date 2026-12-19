@@ -215,7 +215,7 @@ class MainActivity : AppCompatActivity() {
     private var lyricExportTargetTrack: Track? = null
 
     inner class TabPageHolder(val tabIndex: Int) {
-        val scrollStates = HashMap<String, Pair<Int, Int>>()
+        val scrollStates = HashMap<String, android.os.Parcelable?>()
 
         val root = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.VERTICAL
@@ -325,18 +325,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         fun saveCurrentScrollState(key: String) {
-            val pos = gridManager.findFirstVisibleItemPosition()
-            if (pos != RecyclerView.NO_POSITION) {
-                val firstChild = gridManager.findViewByPosition(pos)
-                val offset = if (firstChild != null) firstChild.top - recycler.paddingTop else 0
-                scrollStates[key] = pos to offset
-            }
+            scrollStates[key] = gridManager.onSaveInstanceState()
         }
 
         fun restoreScrollState(key: String) {
             val saved = scrollStates[key] ?: return
             recycler.stopScroll()
-            gridManager.scrollToPositionWithOffset(saved.first, saved.second)
+            gridManager.onRestoreInstanceState(saved)
         }
 
         init {
