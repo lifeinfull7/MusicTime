@@ -128,6 +128,16 @@ class LocalStore(context: Context) {
     private val prefs = appContext.getSharedPreferences("musictime_store", Context.MODE_PRIVATE)
     private val metaPrefs = appContext.getSharedPreferences("musictime_meta_cache", Context.MODE_PRIVATE)
 
+    init {
+        if (!prefs.getBoolean("v292_mix_defaults_migrated", false)) {
+            prefs.edit()
+                .putBoolean("allow_mix_playback", true)
+                .putBoolean("anti_duck", true)
+                .putBoolean("v292_mix_defaults_migrated", true)
+                .apply()
+        }
+    }
+
     var autoScanEnabled: Boolean
         get() = prefs.getBoolean("auto_scan", true)
         set(v) = prefs.edit().putBoolean("auto_scan", v).apply()
@@ -143,7 +153,7 @@ class LocalStore(context: Context) {
         set(v) = prefs.edit().putBoolean("follow_system_volume", v).apply()
 
     var antiDuckEnabled: Boolean
-        get() = prefs.getBoolean("anti_duck", false)
+        get() = prefs.getBoolean("anti_duck", true)
         set(v) = prefs.edit().putBoolean("anti_duck", v).apply()
 
     // 打开软件自动播放

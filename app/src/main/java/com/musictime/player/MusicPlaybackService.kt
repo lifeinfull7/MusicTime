@@ -94,7 +94,7 @@ class MusicPlaybackService : Service() {
         private set
     var allowMixPlayback: Boolean = true
         private set
-    var useAntiDuckChannel: Boolean = false
+    var useAntiDuckChannel: Boolean = true
         private set
     var followSystemVolume: Boolean = true
         private set
@@ -270,8 +270,11 @@ class MusicPlaybackService : Service() {
             isActive = true
         }
 
-        player = ExoPlayer.Builder(this).build().apply {
-            setAudioAttributes(buildAudioAttributes(useAntiDuckChannel), !allowMixPlayback)
+        player = ExoPlayer.Builder(this)
+            .setAudioAttributes(buildAudioAttributes(useAntiDuckChannel), !allowMixPlayback)
+            .setHandleAudioBecomingNoisy(false)
+            .build()
+            .apply {
             skipSilenceEnabled = false
             playbackParameters = PlaybackParameters(store.playbackSpeed, store.playbackPitch)
             addListener(object : Player.Listener {
@@ -347,9 +350,10 @@ class MusicPlaybackService : Service() {
 
     private fun buildAudioAttributes(antiDuck: Boolean): AudioAttributes {
         val usage = if (antiDuck) C.USAGE_GAME else C.USAGE_MEDIA
+        val contentType = if (antiDuck) C.AUDIO_CONTENT_TYPE_SONIFICATION else C.AUDIO_CONTENT_TYPE_MUSIC
         return AudioAttributes.Builder()
             .setUsage(usage)
-            .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+            .setContentType(contentType)
             .build()
     }
 

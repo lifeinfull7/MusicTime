@@ -917,6 +917,7 @@ class MainActivity : AppCompatActivity() {
                     updateTabPillsVisual()
                     scrollTabIntoView(position)
                     updateBatchBarVisibility()
+                    updateIndexSidebarAppearance()
                 }
             })
         }
@@ -1315,37 +1316,89 @@ class MainActivity : AppCompatActivity() {
         target.clearFocus()
     }
 
+    private fun activeIndexAvailableLetters(): Set<String> {
+        return if (searchQuery.isNotEmpty()) {
+            searchAdapter.availableLetters()
+        } else {
+            pageHolders[currentTabIndex]?.adapter?.availableLetters().orEmpty()
+        }
+    }
+
+    private fun updateIndexSidebarAppearance(activeLetter: String? = null) {
+        if (!::indexSidebar.isInitialized) return
+        val t = theme()
+        val available = activeIndexAvailableLetters()
+        val count = minOf(indexSidebar.childCount, PinyinIndexer.LETTERS.size)
+        for (i in 0 until count) {
+            val tv = indexSidebar.getChildAt(i) as? TextView ?: continue
+            val ch = PinyinIndexer.LETTERS[i]
+            when {
+                ch == activeLetter -> {
+                    tv.setTextColor(t.accent)
+                    tv.typeface = Typeface.DEFAULT_BOLD
+                    tv.alpha = 1f
+                }
+                ch in available -> {
+                    tv.setTextColor(t.textPrimary)
+                    tv.typeface = Typeface.DEFAULT
+                    tv.alpha = 0.85f
+                }
+                else -> {
+                    tv.setTextColor(t.textSecondary)
+                    tv.typeface = Typeface.DEFAULT
+                    tv.alpha = 0.28f
+                }
+            }
+        }
+    }
+
+    private fun hitTestIndexSidebarLetter(y: Float): Int {
+        val count = minOf(indexSidebar.childCount, PinyinIndexer.LETTERS.size)
+        if (count <= 0) return -1
+        val first = indexSidebar.getChildAt(0)
+        val last = indexSidebar.getChildAt(count - 1)
+        if (y <= first.top) return 0
+        if (y >= last.bottom) return count - 1
+        for (i in 0 until count) {
+            val child = indexSidebar.getChildAt(i)
+            if (y >= child.top && y < child.bottom) return i
+        }
+        val contentH = (last.bottom - first.top).coerceAtLeast(1)
+        val rel = ((y - first.top) / contentH.toFloat()).coerceIn(0f, 0.9999f)
+        return (rel * count).toInt().coerceIn(0, count - 1)
+    }
+
     private fun setupDraggableIndexBar() {
         var lastLetter = ""
         var scrollSeq = 0
         indexSidebar.setOnTouchListener { v, event ->
-            val contentH = v.height - v.paddingTop - v.paddingBottom
-            if (contentH <= 0) return@setOnTouchListener false
+            if (indexSidebar.childCount == 0) return@setOnTouchListener false
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
                     v.parent?.requestDisallowInterceptTouchEvent(true)
-                    val relY = (event.y - v.paddingTop).coerceIn(0f, contentH - 0.01f)
-                    val idx = ((relY / contentH.toFloat()) * PinyinIndexer.LETTERS.size)
-                        .toInt()
-                        .coerceIn(0, PinyinIndexer.LETTERS.lastIndex)
+                    val idx = hitTestIndexSidebarLetter(event.y)
+                    if (idx !in PinyinIndexer.LETTERS.indices) return@setOnTouchListener true
                     val letter = PinyinIndexer.LETTERS[idx]
+                    val target = if (searchQuery.isNotEmpty()) {
+                        searchAdapter.findPositionForLetter(letter)
+                    } else {
+                        pageHolders[currentTabIndex]?.adapter?.findPositionForLetter(letter) ?: -1
+                    }
+                    val t = theme()
                     indexBubble.text = letter
-                    indexBubble.background = roundedBg(theme().accent, 32)
+                    indexBubble.background = roundedBg(if (target >= 0) t.accent else 0xFF8C8C94.toInt(), 32)
                     indexBubble.visibility = View.VISIBLE
+                    updateIndexSidebarAppearance(activeLetter = letter)
                     if (event.actionMasked == MotionEvent.ACTION_DOWN || letter != lastLetter) {
                         lastLetter = letter
                         val seq = ++scrollSeq
-                        if (searchQuery.isNotEmpty()) {
-                            val target = searchAdapter.findPositionForLetter(letter)
-                            if (target >= 0) {
+                        if (target >= 0) {
+                            if (searchQuery.isNotEmpty()) {
                                 searchRecycler.stopScroll()
                                 (searchRecycler.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(target, 0)
-                            }
-                        } else {
-                            val page = pageHolders[currentTabIndex]
-                            if (page != null) {
-                                val target = page.adapter.findPositionForLetter(letter)
-                                if (target >= 0) {
+                            } else {
+                                val page = pageHolders[currentTabIndex]
+                                if (page != null) {
                                     val rv = page.recycler
                                     val gm = page.gridManager
                                     rv.stopScroll()
@@ -1364,6 +1417,7 @@ class MainActivity : AppCompatActivity() {
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     lastLetter = ""
                     indexBubble.visibility = View.GONE
+                    updateIndexSidebarAppearance(activeLetter = null)
                     true
                 }
                 else -> false
@@ -3151,9 +3205,7 @@ class MainActivity : AppCompatActivity() {
             if (child is ImageView && i >= 2) child.setColorFilter(t.textPrimary)
         }
 
-        for (i in 0 until indexSidebar.childCount) {
-            (indexSidebar.getChildAt(i) as? TextView)?.setTextColor(t.textSecondary)
-        }
+        updateIndexSidebarAppearance()
 
         val art = currentTrack?.let { AlbumArtLoader.getCachedOrNull(it.uriString) } ?: AlbumArtLoader.makePlaceholder(this, t)
         miniCover.setImageBitmap(art)
@@ -3663,12 +3715,14 @@ class MainActivity : AppCompatActivity() {
         return when (currentSort) {
             SortMode.AZ, SortMode.TITLE -> list.sortedWith(
                 compareBy<Track> { PinyinIndexer.letterOrder(PinyinIndexer.initialLetter(it.title)) }
+                    .thenBy { PinyinIndexer.sortKey(it.title) }
                     .thenBy { it.title.lowercase(Locale.ROOT) }
             )
             SortMode.PLAY_COUNT -> list.sortedByDescending { store.getPlayCount(it.id) }
             SortMode.DURATION -> list.sortedByDescending { it.durationMs }
             SortMode.ARTIST -> list.sortedWith(
                 compareBy<Track> { PinyinIndexer.letterOrder(PinyinIndexer.initialLetter(it.artist)) }
+                    .thenBy { PinyinIndexer.sortKey(it.artist) }
                     .thenBy { it.artist.lowercase(Locale.ROOT) }
             )
         }
@@ -3679,6 +3733,7 @@ class MainActivity : AppCompatActivity() {
         if (searchQuery.isEmpty()) {
             searchRecycler.visibility = View.GONE
             viewPager.visibility = View.VISIBLE
+            updateIndexSidebarAppearance()
             return
         }
         viewPager.visibility = View.GONE
@@ -3721,6 +3776,7 @@ class MainActivity : AppCompatActivity() {
         }
         searchAdapter.submit(items, t, store.sizeScaleMode)
         searchRecycler.scrollToPosition(0)
+        updateIndexSidebarAppearance()
     }
 
     private fun renderAllTabs(preserveScroll: Boolean = false) {
@@ -3778,6 +3834,9 @@ class MainActivity : AppCompatActivity() {
                 page.gridManager.onRestoreInstanceState(state)
             }
         }
+        if (tabIndex == currentTabIndex) {
+            updateIndexSidebarAppearance()
+        }
     }
 
     private fun makeTrackRow(tr: Track, idx: Int): LibraryItem.TrackRow {
@@ -3801,7 +3860,25 @@ class MainActivity : AppCompatActivity() {
         if (sorted.isEmpty()) {
             items.add(LibraryItem.EmptyHint(getString(if (isScanning) R.string.scanning_folder else R.string.empty_library)))
         } else {
-            sorted.forEachIndexed { idx, tr -> items.add(makeTrackRow(tr, idx)) }
+            val useAlphaSections = currentSort == SortMode.AZ || currentSort == SortMode.TITLE || currentSort == SortMode.ARTIST
+            if (useAlphaSections) {
+                val letterCounts = LinkedHashMap<String, Int>()
+                sorted.forEach { tr ->
+                    val ltr = PinyinIndexer.initialLetter(if (currentSort == SortMode.ARTIST) tr.artist else tr.title)
+                    letterCounts[ltr] = (letterCounts[ltr] ?: 0) + 1
+                }
+                var lastLetter = ""
+                sorted.forEachIndexed { idx, tr ->
+                    val ltr = PinyinIndexer.initialLetter(if (currentSort == SortMode.ARTIST) tr.artist else tr.title)
+                    if (ltr != lastLetter) {
+                        lastLetter = ltr
+                        items.add(LibraryItem.SectionHeader(ltr, letterCounts[ltr] ?: 0))
+                    }
+                    items.add(makeTrackRow(tr, idx))
+                }
+            } else {
+                sorted.forEachIndexed { idx, tr -> items.add(makeTrackRow(tr, idx)) }
+            }
         }
         page.adapter.submit(items, t, store.sizeScaleMode)
     }
@@ -3940,10 +4017,22 @@ class MainActivity : AppCompatActivity() {
             } else {
                 val grouped = allTracks.groupBy { it.folderPath.ifBlank { it.folderName } }.entries.sortedWith(
                     compareBy<Map.Entry<String, List<Track>>> { PinyinIndexer.letterOrder(PinyinIndexer.initialLetter(it.key.substringAfterLast('/'))) }
+                        .thenBy { PinyinIndexer.sortKey(it.key.substringAfterLast('/')) }
                         .thenBy { it.key.substringAfterLast('/').lowercase(Locale.ROOT) }
                 )
+                val letterCounts = LinkedHashMap<String, Int>()
+                grouped.forEach { (fullPath, _) ->
+                    val ltr = PinyinIndexer.initialLetter(fullPath.substringAfterLast('/'))
+                    letterCounts[ltr] = (letterCounts[ltr] ?: 0) + 1
+                }
+                var lastLetter = ""
                 grouped.forEach { (fullPath, list) ->
                     val leafName = fullPath.substringAfterLast('/')
+                    val ltr = PinyinIndexer.initialLetter(leafName)
+                    if (ltr != lastLetter) {
+                        lastLetter = ltr
+                        items.add(LibraryItem.SectionHeader(ltr, letterCounts[ltr] ?: 0))
+                    }
                     items.add(
                         LibraryItem.FolderCard(
                             key = fullPath,
@@ -3954,7 +4043,7 @@ class MainActivity : AppCompatActivity() {
                             preview2 = list.getOrNull(1)?.let { "♪ ${it.title}" },
                             isSelectionMode = isSelectionMode && selectionKind == "FOLDER",
                             isSelected = isSelectionMode && selectionKind == "FOLDER" && fullPath in selectedGroupKeys,
-                            indexLetter = PinyinIndexer.initialLetter(leafName)
+                            indexLetter = ltr
                         )
                     )
                 }
@@ -4009,11 +4098,25 @@ class MainActivity : AppCompatActivity() {
 
         val sortedChildFolders = childFoldersMap.entries.sortedWith(
             compareBy<Map.Entry<String, MutableList<Track>>> { PinyinIndexer.letterOrder(PinyinIndexer.initialLetter(it.key.substringAfterLast('/'))) }
+                .thenBy { PinyinIndexer.sortKey(it.key.substringAfterLast('/')) }
                 .thenBy { it.key.substringAfterLast('/').lowercase(Locale.ROOT) }
         )
 
+        val folderLetterCounts = LinkedHashMap<String, Int>()
+        if (sortedChildFolders.size >= 4) {
+            sortedChildFolders.forEach { (childFullPath, _) ->
+                val ltr = PinyinIndexer.initialLetter(childFullPath.substringAfterLast('/'))
+                folderLetterCounts[ltr] = (folderLetterCounts[ltr] ?: 0) + 1
+            }
+        }
+        var lastFolderLetter = ""
         sortedChildFolders.forEach { (childFullPath, subtreeTracks) ->
             val displayName = childFullPath.substringAfterLast('/')
+            val ltr = PinyinIndexer.initialLetter(displayName)
+            if (sortedChildFolders.size >= 4 && ltr != lastFolderLetter) {
+                lastFolderLetter = ltr
+                items.add(LibraryItem.SectionHeader(ltr, folderLetterCounts[ltr] ?: 0))
+            }
             val subNames = subtreeTracks.mapNotNull { tr ->
                 val fp = tr.folderPath.trim('/')
                 if (fp.startsWith("$childFullPath/")) fp.removePrefix("$childFullPath/").substringBefore('/') else null
@@ -4034,7 +4137,7 @@ class MainActivity : AppCompatActivity() {
                     preview2 = p2,
                     isSelectionMode = isSelectionMode && selectionKind == "FOLDER",
                     isSelected = isSelectionMode && selectionKind == "FOLDER" && childFullPath in selectedGroupKeys,
-                    indexLetter = PinyinIndexer.initialLetter(displayName)
+                    indexLetter = ltr
                 )
             )
         }
@@ -4069,6 +4172,7 @@ class MainActivity : AppCompatActivity() {
         page.subBackBar.visibility = View.GONE
         val grouped = allTracks.groupBy { it.artist }.entries.sortedWith(
             compareBy<Map.Entry<String, List<Track>>> { PinyinIndexer.letterOrder(PinyinIndexer.initialLetter(it.key)) }
+                .thenBy { PinyinIndexer.sortKey(it.key) }
                 .thenBy { it.key.lowercase(Locale.ROOT) }
                 .thenByDescending { it.value.size }
         )
@@ -4076,7 +4180,18 @@ class MainActivity : AppCompatActivity() {
         if (grouped.isEmpty()) {
             items.add(LibraryItem.EmptyHint(getString(if (isScanning) R.string.scanning_folder else R.string.empty_list)))
         } else {
+            val letterCounts = LinkedHashMap<String, Int>()
+            grouped.forEach { (artistName, _) ->
+                val ltr = PinyinIndexer.initialLetter(artistName)
+                letterCounts[ltr] = (letterCounts[ltr] ?: 0) + 1
+            }
+            var lastLetter = ""
             grouped.forEach { (artistName, list) ->
+                val ltr = PinyinIndexer.initialLetter(artistName)
+                if (ltr != lastLetter) {
+                    lastLetter = ltr
+                    items.add(LibraryItem.SectionHeader(ltr, letterCounts[ltr] ?: 0))
+                }
                 items.add(
                     LibraryItem.ArtistCard(
                         artistName = artistName,
@@ -4086,7 +4201,7 @@ class MainActivity : AppCompatActivity() {
                         sampleUris = list.take(4).map { it.uriString },
                         isSelectionMode = isSelectionMode && selectionKind == "ARTIST",
                         isSelected = isSelectionMode && selectionKind == "ARTIST" && artistName in selectedGroupKeys,
-                        indexLetter = PinyinIndexer.initialLetter(artistName)
+                        indexLetter = ltr
                     )
                 )
             }
@@ -4114,6 +4229,7 @@ class MainActivity : AppCompatActivity() {
         page.subBackBar.visibility = View.GONE
         val grouped = allTracks.groupBy { it.album }.entries.sortedWith(
             compareBy<Map.Entry<String, List<Track>>> { PinyinIndexer.letterOrder(PinyinIndexer.initialLetter(it.key)) }
+                .thenBy { PinyinIndexer.sortKey(it.key) }
                 .thenBy { it.key.lowercase(Locale.ROOT) }
                 .thenByDescending { it.value.size }
         )
@@ -4121,7 +4237,18 @@ class MainActivity : AppCompatActivity() {
         if (grouped.isEmpty()) {
             items.add(LibraryItem.EmptyHint(getString(if (isScanning) R.string.scanning_folder else R.string.empty_list)))
         } else {
+            val letterCounts = LinkedHashMap<String, Int>()
+            grouped.forEach { (albumName, _) ->
+                val ltr = PinyinIndexer.initialLetter(albumName)
+                letterCounts[ltr] = (letterCounts[ltr] ?: 0) + 1
+            }
+            var lastLetter = ""
             grouped.forEachIndexed { idx, (albumName, list) ->
+                val ltr = PinyinIndexer.initialLetter(albumName)
+                if (ltr != lastLetter) {
+                    lastLetter = ltr
+                    items.add(LibraryItem.SectionHeader(ltr, letterCounts[ltr] ?: 0))
+                }
                 items.add(
                     LibraryItem.AlbumCard(
                         albumName = albumName,
@@ -4132,7 +4259,7 @@ class MainActivity : AppCompatActivity() {
                         colorSeed = idx,
                         isSelectionMode = isSelectionMode && selectionKind == "ALBUM",
                         isSelected = isSelectionMode && selectionKind == "ALBUM" && albumName in selectedGroupKeys,
-                        indexLetter = PinyinIndexer.initialLetter(albumName)
+                        indexLetter = ltr
                     )
                 )
             }

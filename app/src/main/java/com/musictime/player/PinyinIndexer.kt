@@ -2,7 +2,9 @@ package com.musictime.player
 
 import android.icu.text.Transliterator
 import android.os.Build
+import java.text.Collator
 import java.text.Normalizer
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 object PinyinIndexer {
@@ -11,12 +13,24 @@ object PinyinIndexer {
         "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "#"
     )
 
+    private val COLLATOR_ANCHORS = arrayOf(
+        "啊" to "A", "芭" to "B", "擦" to "C", "搭" to "D", "蛾" to "E",
+        "发" to "F", "噶" to "G", "哈" to "H", "击" to "J", "喀" to "K",
+        "垃" to "L", "妈" to "M", "拿" to "N", "哦" to "O", "啪" to "P",
+        "期" to "Q", "然" to "R", "撒" to "S", "塌" to "T", "挖" to "W",
+        "昔" to "X", "压" to "Y", "匝" to "Z"
+    )
+
     fun letterOrder(letter: String): Int {
         val idx = LETTERS.indexOf(letter)
         return if (idx >= 0) idx else LETTERS.lastIndex
     }
 
     private val charCache = ConcurrentHashMap<Char, String>()
+    private val sortKeyCache = ConcurrentHashMap<String, String>()
+    private val chinaCollator: Collator by lazy {
+        Collator.getInstance(Locale.CHINA)
+    }
     private val transliterator: Transliterator? by lazy {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             runCatching { Transliterator.getInstance("Han-Latin; Latin-ASCII") }.getOrNull()
@@ -31,6 +45,11 @@ object PinyinIndexer {
         }
     }
 
+    private fun isCjkIdeograph(ch: Char): Boolean {
+        val code = ch.code
+        return (code in 0x4E00..0x9FFF) || (code in 0x3400..0x4DBF) || (code in 0xF900..0xFAFF)
+    }
+
     fun initialLetter(raw: String): String {
         val cleaned = stripLeadingDecorators(raw)
         val first = cleaned.firstOrNull() ?: return "#"
@@ -39,17 +58,20 @@ object PinyinIndexer {
 
         // Common Chinese polyphonic surnames / characters
         when (first) {
-            '马', '馬', '麦', '麥', '缪', '繆' -> return "M"
+            '阿' -> return "A"
+            '柏' -> return "B"
             '重', '长', '長' -> return "C"
-            '乐', '樂' -> return "L"
-            '曾', '查', '翟' -> return "Z"
-            '仇', '覃' -> return "Q"
-            '单', '單', '沈' -> return "S"
+            '盖', '蓋', '葛' -> return "G"
             '解' -> return "X"
-            '区', '區' -> return "O"
-            '任' -> return "R"
-            '朴' -> return "P"
+            '乐', '樂' -> return "L"
+            '马', '馬', '麦', '麥', '缪', '繆' -> return "M"
             '宁', '寧' -> return "N"
+            '区', '區' -> return "O"
+            '朴' -> return "P"
+            '仇', '覃' -> return "Q"
+            '任' -> return "R"
+            '单', '單', '沈' -> return "S"
+            '曾', '查', '翟' -> return "Z"
         }
 
         charCache[first]?.let { return it }
@@ -59,54 +81,76 @@ object PinyinIndexer {
         return mapped
     }
 
-    private fun resolveChar(ch: Char): String {
-        // Normalize accented Latin characters (e.g. Vietnamese / European diacritics)
+    fun sortKey(raw: String): String {
+        sortKeyCache[raw]?.let { return it }
+        val cleaned = stripLeadingDecorators(raw)
+        if (cleaned.isEmpty()) return ""
+        val prefix = if (cleaned.length > 24) cleaned.substring(0, 24) else cleaned
+        val t = transliterator
+        val converted = if (t != null) {
+            runCatching { t.transliterate(prefix) }.getOrDefault(prefix)
+        } else {
+            prefix
+        }
         val normalized = runCatching {
-            Normalizer.normalize(ch.toString(), Normalizer.Form.NFD)
+            Normalizer.normalize(converted, Normalizer.Form.NFKD)
+        }.getOrDefault(converted)
+        val sb = StringBuilder(normalized.length)
+        for (ch in normalized) {
+            val type = Character.getType(ch)
+            if (type == Character.NON_SPACING_MARK.toInt() || type == Character.COMBINING_SPACING_MARK.toInt()) {
+                continue
+            }
+            if (!ch.isWhitespace()) {
+                sb.append(ch.lowercaseChar())
+            }
+        }
+        val result = if (sb.isNotEmpty()) sb.toString() else cleaned.lowercase(Locale.ROOT)
+        if (sortKeyCache.size < 4096) {
+            sortKeyCache[raw] = result
+        }
+        return result
+    }
+
+    private fun resolveChar(ch: Char): String {
+        // Normalize full-width & accented Latin characters (e.g. Vietnamese / European diacritics)
+        val normalized = runCatching {
+            Normalizer.normalize(ch.toString(), Normalizer.Form.NFKD)
         }.getOrDefault("")
-        val normFirst = normalized.firstOrNull()?.uppercaseChar()
-        if (normFirst != null && normFirst in 'A'..'Z') return normFirst.toString()
+        for (nc in normalized) {
+            val up = nc.uppercaseChar()
+            if (up in 'A'..'Z') return up.toString()
+        }
+
+        if (!isCjkIdeograph(ch)) return "#"
 
         val t = transliterator
         if (t != null) {
             val latin = runCatching { t.transliterate(ch.toString()) }.getOrDefault("")
-            val c = latin.firstOrNull()?.uppercaseChar()
-            if (c != null && c in 'A'..'Z') return c.toString()
+            for (lc in latin) {
+                val up = lc.uppercaseChar()
+                if (up in 'A'..'Z') return up.toString()
+            }
         }
-        // Fallback GBK boundary lookup for API 26-28
+
+        // Exact Mandarin pinyin fallback using China Collator (supports Simplified & Traditional Han)
         return runCatching {
-            val bytes = ch.toString().toByteArray(charset("GB2312"))
-            if (bytes.size == 2) {
-                val code = ((bytes[0].toInt() and 0xFF) shl 8) or (bytes[1].toInt() and 0xFF)
-                when {
-                    code < 0xB0A1 -> "#"
-                    code < 0xB0C5 -> "A"
-                    code < 0xB2C1 -> "B"
-                    code < 0xB4EE -> "C"
-                    code < 0xB6EA -> "D"
-                    code < 0xB7A2 -> "E"
-                    code < 0xB8C1 -> "F"
-                    code < 0xB9FE -> "G"
-                    code < 0xBBF7 -> "H"
-                    code < 0xBFA6 -> "J"
-                    code < 0xC0AC -> "K"
-                    code < 0xC2E8 -> "L"
-                    code < 0xC4C3 -> "M"
-                    code < 0xC5B6 -> "N"
-                    code < 0xC5BE -> "O"
-                    code < 0xC6DA -> "P"
-                    code < 0xC8BB -> "Q"
-                    code < 0xC8F6 -> "R"
-                    code < 0xCBFA -> "S"
-                    code < 0xCDDA -> "T"
-                    code < 0xCEF4 -> "W"
-                    code < 0xD1B9 -> "X"
-                    code < 0xD4D1 -> "Y"
-                    code <= 0xD7F9 -> "Z"
-                    else -> "#"
+            val s = ch.toString()
+            synchronized(chinaCollator) {
+                if (chinaCollator.compare(s, COLLATOR_ANCHORS[0].first) < 0) return@runCatching "#"
+                var lo = 0
+                var hi = COLLATOR_ANCHORS.lastIndex
+                var ans = 0
+                while (lo <= hi) {
+                    val mid = (lo + hi) ushr 1
+                    if (chinaCollator.compare(s, COLLATOR_ANCHORS[mid].first) >= 0) {
+                        ans = mid
+                        lo = mid + 1
+                    } else {
+                        hi = mid - 1
+                    }
                 }
-            } else {
-                "#"
+                COLLATOR_ANCHORS[ans].second
             }
         }.getOrDefault("#")
     }

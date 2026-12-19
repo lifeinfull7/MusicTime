@@ -32,6 +32,13 @@ sealed class LibraryItem {
         val onAction: (() -> Unit)? = null
     ) : LibraryItem()
 
+    data class SectionHeader(
+        val letter: String,
+        val count: Int
+    ) : LibraryItem() {
+        override val indexLetter: String = letter
+    }
+
     data class FolderCard(
         val key: String,
         val displayName: String,
@@ -118,14 +125,41 @@ class LibraryAdapter(
         const val TYPE_ALBUM = 4
         const val TYPE_TRACK = 5
         const val TYPE_EMPTY = 6
+        const val TYPE_SECTION_HEADER = 7
     }
 
     private var items: List<LibraryItem> = emptyList()
+    private var letterPositionMap: Map<String, Int> = emptyMap()
     private var theme: ThemePreset = MusicThemes.PRESETS.first()
     private var scaleMode: Int = 1
 
+    private fun rebuildLetterIndex(list: List<LibraryItem>) {
+        val map = LinkedHashMap<String, Int>()
+        var hasSections = false
+        for (i in list.indices) {
+            val item = list[i]
+            if (item is LibraryItem.SectionHeader) {
+                hasSections = true
+                if (!map.containsKey(item.letter)) {
+                    map[item.letter] = i
+                }
+            }
+        }
+        if (!hasSections) {
+            for (i in list.indices) {
+                val item = list[i]
+                if (item is LibraryItem.Header || item is LibraryItem.EmptyHint || item is LibraryItem.PlaylistCard) continue
+                if (!map.containsKey(item.indexLetter)) {
+                    map[item.indexLetter] = i
+                }
+            }
+        }
+        letterPositionMap = map
+    }
+
     private fun itemStableKey(item: LibraryItem): String = when (item) {
         is LibraryItem.Header -> "H"
+        is LibraryItem.SectionHeader -> "SH:${item.letter}"
         is LibraryItem.FolderCard -> "F:${item.key}:${item.isTreeNode}"
         is LibraryItem.PlaylistCard -> "P:${item.id}"
         is LibraryItem.ArtistCard -> "AR:${item.artistName}"
@@ -153,6 +187,7 @@ class LibraryAdapter(
         scaleMode = newScaleMode
         if (styleChanged || items.isEmpty() || newItems.isEmpty()) {
             items = newItems
+            rebuildLetterIndex(newItems)
             notifyDataSetChanged()
             return
         }
@@ -168,6 +203,7 @@ class LibraryAdapter(
             }
         })
         items = newItems
+        rebuildLetterIndex(newItems)
         diff.dispatchUpdatesTo(this)
     }
 
@@ -181,26 +217,17 @@ class LibraryAdapter(
         }
     }
 
+    fun availableLetters(): Set<String> = letterPositionMap.keys
+
     fun findPositionForLetter(letter: String): Int {
-        val targetOrder = PinyinIndexer.letterOrder(letter)
-        var firstGte = -1
-        var lastValidIdx = -1
-        for (i in items.indices) {
-            val item = items[i]
-            if (item is LibraryItem.Header || item is LibraryItem.EmptyHint) continue
-            lastValidIdx = i
-            if (item.indexLetter == letter) return i
-            if (firstGte < 0 && PinyinIndexer.letterOrder(item.indexLetter) >= targetOrder) {
-                firstGte = i
-            }
-        }
-        return if (firstGte >= 0) firstGte else lastValidIdx
+        return letterPositionMap[letter] ?: -1
     }
 
     override fun getItemCount(): Int = items.size
 
     override fun getItemViewType(position: Int): Int = when (items[position]) {
         is LibraryItem.Header -> TYPE_HEADER
+        is LibraryItem.SectionHeader -> TYPE_SECTION_HEADER
         is LibraryItem.FolderCard -> TYPE_FOLDER
         is LibraryItem.PlaylistCard -> TYPE_PLAYLIST
         is LibraryItem.ArtistCard -> TYPE_ARTIST
@@ -301,6 +328,12 @@ class LibraryAdapter(
                     setMargins(dp(2), dp(4), dp(2), dp(4))
                 }
             })
+            TYPE_SECTION_HEADER -> SectionHeaderVH(LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(8), dp(10), dp(8), dp(4))
+                layoutParams = RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            })
             else -> EmptyVH(TextView(context).apply {
                 gravity = Gravity.CENTER
                 setPadding(dp(24), dp(48), dp(24), dp(48))
@@ -314,6 +347,7 @@ class LibraryAdapter(
         val cardBg = if (t.isDark) 0xFF23252C.toInt() else 0xFFFFFFFF.toInt()
         when (val item = items[position]) {
             is LibraryItem.Header -> (holder as HeaderVH).bind(item, t)
+            is LibraryItem.SectionHeader -> (holder as SectionHeaderVH).bind(item, t)
             is LibraryItem.FolderCard -> (holder as FolderVH).bind(item, t, cardBg)
             is LibraryItem.PlaylistCard -> (holder as PlaylistVH).bind(item, t, cardBg)
             is LibraryItem.ArtistCard -> (holder as ArtistVH).bind(item, t, cardBg)
@@ -840,6 +874,39 @@ class LibraryAdapter(
                 onTrackLongClick(item.track)
                 true
             }
+        }
+    }
+
+    inner class SectionHeaderVH(val root: LinearLayout) : RecyclerView.ViewHolder(root) {
+        private val badgeTv = TextView(context).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(9), dp(2), dp(9), dp(2))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(8)
+            }
+        }
+        private val lineView = View(context).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(1), 1f)
+        }
+        private val countTv = TextView(context).apply {
+            setPadding(dp(8), 0, dp(2), 0)
+        }
+        init {
+            root.addView(badgeTv)
+            root.addView(lineView)
+            root.addView(countTv)
+        }
+        fun bind(item: LibraryItem.SectionHeader, t: ThemePreset) {
+            badgeTv.text = item.letter
+            badgeTv.setTextColor(t.accent)
+            badgeTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(13f))
+            val badgeBg = if (t.isDark) 0x26FFFFFF else 0x18000000
+            badgeTv.background = roundedBg(badgeBg, 10)
+            lineView.setBackgroundColor(if (t.isDark) 0x22FFFFFF else 0x16000000)
+            countTv.text = item.count.toString()
+            countTv.setTextColor(t.textSecondary)
+            countTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(11f))
         }
     }
 
