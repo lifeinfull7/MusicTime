@@ -337,7 +337,7 @@ class MainActivity : AppCompatActivity() {
             }
             var savedLayoutState: Parcelable? = null
             var hasRendered: Boolean = false
-            var renderedThemeId: String = ""
+            var renderedThemeId: Int = -1
             var renderedScaleMode: Int = -1
             var renderedTrackCount: Int = -1
             var renderedSelectionMode: Boolean = false
@@ -1303,14 +1303,14 @@ class MainActivity : AppCompatActivity() {
             if (isSearchVisible) {
                 target.requestFocus()
                 target.setSelection(target.text?.length ?: 0)
-                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
                 imm?.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT)
             }
         }, 60L)
     }
 
     private fun hideSoftKeyboard(target: View) {
-        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
         imm?.hideSoftInputFromWindow(target.windowToken, 0)
         target.clearFocus()
     }
