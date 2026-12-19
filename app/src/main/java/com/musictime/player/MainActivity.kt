@@ -3658,6 +3658,10 @@ class MainActivity : AppCompatActivity() {
             page.subBackBar.visibility = if (targetKey.startsWith("ROOT")) View.GONE else View.VISIBLE
             return
         }
+        if (dropLayerKey != null && !resetScrollToTop && !preserveCurrentScroll && page.adapter.itemCount > 0) {
+            page.subBackBar.visibility = if (targetKey.startsWith("ROOT")) View.GONE else View.VISIBLE
+            return
+        }
 
         when (tabIndex) {
             TAB_SONGS -> renderSongsTab(page, t)
