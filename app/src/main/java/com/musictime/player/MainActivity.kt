@@ -324,6 +324,9 @@ class MainActivity : AppCompatActivity() {
                     ViewGroup.LayoutParams.MATCH_PARENT
                 )
             }
+            var savedPos: Int = RecyclerView.NO_POSITION
+            var savedOffset: Int = 0
+            var hasRendered: Boolean = false
         }
 
         private val layerMap = LinkedHashMap<String, LayerView>()
@@ -333,21 +336,34 @@ class MainActivity : AppCompatActivity() {
         private fun getOrCreateLayer(key: String): LayerView {
             return layerMap.getOrPut(key) {
                 LayerView(key).also { lv ->
-                    lv.recycler.visibility = View.GONE
+                    lv.recycler.visibility = View.INVISIBLE
                     swipeHost.addView(lv.recycler)
                 }
             }
         }
 
+        fun activeLayer(): LayerView = getOrCreateLayer(activeKey)
+
         fun switchToLayer(targetKey: String, dropKey: String? = null) {
+            if (activeKey != targetKey && dropKey == null) {
+                layerMap[activeKey]?.let { cur ->
+                    val lm = cur.gridManager
+                    val firstPos = lm.findFirstVisibleItemPosition()
+                    val firstView = if (firstPos != RecyclerView.NO_POSITION) lm.findViewByPosition(firstPos) else null
+                    if (firstPos != RecyclerView.NO_POSITION && firstView != null) {
+                        cur.savedPos = firstPos
+                        cur.savedOffset = lm.getDecoratedTop(firstView) - cur.recycler.paddingTop
+                    }
+                }
+            }
             if (dropKey != null && dropKey != targetKey) {
                 layerMap.remove(dropKey)?.let { old ->
                     swipeHost.removeView(old.recycler)
                 }
             }
-            val target = getOrCreateLayer(targetKey)
+            getOrCreateLayer(targetKey)
             for ((k, lv) in layerMap) {
-                lv.recycler.visibility = if (k == targetKey) View.VISIBLE else View.GONE
+                lv.recycler.visibility = if (k == targetKey) View.VISIBLE else View.INVISIBLE
             }
             activeKey = targetKey
             // Keep cache lean (retain current root + active hierarchy)
@@ -384,11 +400,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-        val isPoppingBack = dropLayerKey != null
-        if (isPoppingBack) {
-            page.subBackBar.visibility = if (hasSubStateInTab(tabIndex)) View.VISIBLE else View.GONE
-            return
-        }
     private fun currentScrollKeyForTab(tabIndex: Int): String = when (tabIndex) {
         TAB_PLAYLISTS -> if (selectedPlaylistId == null) "ROOT" else "PL:$selectedPlaylistId"
         TAB_FOLDERS -> if (selectedFolderPath.isNullOrEmpty()) "ROOT_${store.folderViewMode}" else "DIR:$selectedFolderPath"
@@ -3610,14 +3621,18 @@ class MainActivity : AppCompatActivity() {
         val q = searchQuery.trim()
         val hits = allTracks.asSequence()
             .distinctBy { it.id }
-            .distinctBy { "${it.title.trim().lowercase(Locale.ROOT)}|${it.artist.trim().lowercase(Locale.ROOT)}|${it.durationMs / 1000L}" }
-            .filter { tr -> q.isNotEmpty() && (tr.title.contains(q, ignoreCase = true) || tr.artist.contains(q, ignoreCase = true) || tr.album.contains(q, ignoreCase = true)) }
+            .filter { tr ->
+                q.isNotEmpty() && (
+                    tr.title.contains(q, ignoreCase = true) ||
+                        tr.artist.contains(q, ignoreCase = true)
+                )
+            }
             .toList()
             .sortedWith(
-            compareByDescending<Track> { it.title.startsWith(q, ignoreCase = true) }
-                .thenByDescending { it.title.contains(q, ignoreCase = true) }
-                .thenBy { it.title.lowercase(Locale.ROOT) }
-        )
+                compareByDescending<Track> { it.title.startsWith(q, ignoreCase = true) }
+                    .thenByDescending { it.title.contains(q, ignoreCase = true) }
+                    .thenBy { it.title.lowercase(Locale.ROOT) }
+            )
         searchRenderedQueue = hits
         val items = mutableListOf<LibraryItem>(LibraryItem.Header(getString(R.string.search_results, hits.size)))
         if (hits.isEmpty()) {
@@ -3659,26 +3674,43 @@ class MainActivity : AppCompatActivity() {
 
         val targetKey = currentScrollKeyForTab(tabIndex)
         page.switchToLayer(targetKey, dropKey = dropLayerKey)
-        if (dropLayerKey != null && !resetScrollToTop && !preserveCurrentScroll && page.adapter.itemCount > 0) {
-            page.subBackBar.visibility = if (targetKey.startsWith("ROOT")) View.GONE else View.VISIBLE
-            return
-        }
-        if (dropLayerKey != null && !resetScrollToTop && !preserveCurrentScroll && page.adapter.itemCount > 0) {
-            page.subBackBar.visibility = if (targetKey.startsWith("ROOT")) View.GONE else View.VISIBLE
-            return
-        }
+        val layer = page.activeLayer()
+        val isPoppingBack = dropLayerKey != null
 
-        when (tabIndex) {
-            TAB_SONGS -> renderSongsTab(page, t)
-            TAB_PLAYLISTS -> renderPlaylistsTab(page, t)
-            TAB_FOLDERS -> renderFoldersTab(page, t)
-            TAB_ARTISTS -> renderArtistsTab(page, t)
-            TAB_ALBUMS -> renderAlbumsTab(page, t)
+        val skipRedundantCardResubmit = isPoppingBack &&
+            !isSelectionMode &&
+            layer.hasRendered &&
+            (tabIndex == TAB_ARTISTS || tabIndex == TAB_ALBUMS) &&
+            !hasSubStateInTab(tabIndex)
+
+        if (skipRedundantCardResubmit) {
+            page.subBackBar.visibility = View.GONE
+        } else {
+            when (tabIndex) {
+                TAB_SONGS -> renderSongsTab(page, t)
+                TAB_PLAYLISTS -> renderPlaylistsTab(page, t)
+                TAB_FOLDERS -> renderFoldersTab(page, t)
+                TAB_ARTISTS -> renderArtistsTab(page, t)
+                TAB_ALBUMS -> renderAlbumsTab(page, t)
+            }
+            layer.hasRendered = true
         }
 
         if (resetScrollToTop) {
+            layer.savedPos = RecyclerView.NO_POSITION
+            layer.savedOffset = 0
             page.recycler.stopScroll()
             page.gridManager.scrollToPositionWithOffset(0, 0)
+        } else if (isPoppingBack && layer.savedPos != RecyclerView.NO_POSITION) {
+            val restorePos = layer.savedPos
+            val restoreOff = layer.savedOffset
+            page.recycler.stopScroll()
+            page.gridManager.scrollToPositionWithOffset(restorePos, restoreOff)
+            page.recycler.post {
+                if (page.activeLayer() === layer) {
+                    layer.gridManager.scrollToPositionWithOffset(restorePos, restoreOff)
+                }
+            }
         }
     }
 
@@ -3970,9 +4002,9 @@ class MainActivity : AppCompatActivity() {
 
         page.subBackBar.visibility = View.GONE
         val grouped = allTracks.groupBy { it.artist }.entries.sortedWith(
-            compareByDescending<Map.Entry<String, List<Track>>> { it.value.size }
-                .thenBy { PinyinIndexer.initialLetter(it.key) }
+            compareBy<Map.Entry<String, List<Track>>> { PinyinIndexer.initialLetter(it.key) }
                 .thenBy { it.key.lowercase(Locale.ROOT) }
+                .thenByDescending { it.value.size }
         )
         val items = mutableListOf<LibraryItem>()
         if (grouped.isEmpty()) {
@@ -4015,9 +4047,9 @@ class MainActivity : AppCompatActivity() {
 
         page.subBackBar.visibility = View.GONE
         val grouped = allTracks.groupBy { it.album }.entries.sortedWith(
-            compareByDescending<Map.Entry<String, List<Track>>> { it.value.size }
-                .thenBy { PinyinIndexer.initialLetter(it.key) }
+            compareBy<Map.Entry<String, List<Track>>> { PinyinIndexer.initialLetter(it.key) }
                 .thenBy { it.key.lowercase(Locale.ROOT) }
+                .thenByDescending { it.value.size }
         )
         val items = mutableListOf<LibraryItem>()
         if (grouped.isEmpty()) {

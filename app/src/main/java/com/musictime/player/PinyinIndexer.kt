@@ -2,6 +2,7 @@ package com.musictime.player
 
 import android.icu.text.Transliterator
 import android.os.Build
+import java.text.Normalizer
 import java.util.concurrent.ConcurrentHashMap
 
 object PinyinIndexer {
@@ -19,23 +20,33 @@ object PinyinIndexer {
         }
     }
 
-    fun initialLetter(raw: String): String {
-        val trimmed = raw.trim()
-        if (trimmed.isEmpty()) return "#"
-        val cleaned = trimmed.trimStart('[', '【', '(', '（', '《', '「', '"', ' ')
-        val first = cleaned.firstOrNull() ?: return "#"
-        when (first) {
-            '马', '麦' -> return "M"
-            '重', '长' -> return "C"
-            '乐' -> return "L"
-            '曾' -> return "Z"
-            '仇' -> return "Q"
-            '单' -> return "S"
-            '解' -> return "X"
-            '查' -> return "Z"
+    private fun stripLeadingDecorators(raw: String): String {
+        return raw.trim().trimStart { ch ->
+            ch.isWhitespace() || ch in "[]【】()（）《》「」『』\"'“”‘’♪♫★☆-_.,·\u3000"
         }
+    }
+
+    fun initialLetter(raw: String): String {
+        val cleaned = stripLeadingDecorators(raw)
+        val first = cleaned.firstOrNull() ?: return "#"
         if (first in 'A'..'Z') return first.toString()
         if (first in 'a'..'z') return first.uppercaseChar().toString()
+
+        // Common Chinese polyphonic surnames / characters
+        when (first) {
+            '马', '馬', '麦', '麥', '缪', '繆' -> return "M"
+            '重', '长', '長' -> return "C"
+            '乐', '樂' -> return "L"
+            '曾', '查', '翟' -> return "Z"
+            '仇', '覃' -> return "Q"
+            '单', '單', '沈' -> return "S"
+            '解' -> return "X"
+            '区', '區' -> return "O"
+            '任' -> return "R"
+            '朴' -> return "P"
+            '宁', '寧' -> return "N"
+        }
+
         charCache[first]?.let { return it }
 
         val mapped = resolveChar(first)
@@ -44,6 +55,13 @@ object PinyinIndexer {
     }
 
     private fun resolveChar(ch: Char): String {
+        // Normalize accented Latin characters (e.g. Vietnamese / European diacritics)
+        val normalized = runCatching {
+            Normalizer.normalize(ch.toString(), Normalizer.Form.NFD)
+        }.getOrDefault("")
+        val normFirst = normalized.firstOrNull()?.uppercaseChar()
+        if (normFirst != null && normFirst in 'A'..'Z') return normFirst.toString()
+
         val t = transliterator
         if (t != null) {
             val latin = runCatching { t.transliterate(ch.toString()) }.getOrDefault("")
