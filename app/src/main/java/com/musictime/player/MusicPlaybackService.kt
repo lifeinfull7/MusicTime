@@ -142,7 +142,6 @@ class MusicPlaybackService : Service() {
         player = ExoPlayer.Builder(this).build().apply {
             // 核心：handleAudioFocus = false，完全不抢音频焦点、不暂停、不中断
             setAudioAttributes(buildAudioAttributes(useAntiDuckChannel), false)
-            applyPlayMode(store.playMode)
             addListener(object : Player.Listener {
                 override fun onAudioSessionIdChanged(audioSessionId: Int) {
                     attachAudioEffects(audioSessionId)
@@ -176,6 +175,7 @@ class MusicPlaybackService : Service() {
             })
         }
 
+        applyPlayMode(store.playMode)
         attachAudioEffects(player.audioSessionId)
         updateMediaMetadata()
         updatePlaybackState()
