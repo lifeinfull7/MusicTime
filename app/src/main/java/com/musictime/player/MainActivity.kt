@@ -2118,7 +2118,7 @@ class MainActivity : AppCompatActivity() {
         if (filePath.isBlank()) return fallbackFolder
         val parent = File(filePath).parent ?: return fallbackFolder
         val cleaned = parent
-            .replace(Regex("^/storage/emulated/\d+/?"), "")
+            .replace(Regex("^/storage/emulated/[0-9]+/?"), "")
             .replace(Regex("^/storage/[^/]+/?"), "")
             .replace(Regex("^/sdcard/?"), "")
             .trim('/')
@@ -2207,7 +2207,7 @@ class MainActivity : AppCompatActivity() {
                     if (filePath.isNotBlank()) {
                         byKey["p:${filePath.lowercase(Locale.ROOT)}"] = meta
                         val rel = filePath
-                            .replace(Regex("^/storage/emulated/\d+/?"), "")
+                            .replace(Regex("^/storage/emulated/[0-9]+/?"), "")
                             .replace(Regex("^/storage/[^/]+/?"), "")
                             .trim('/')
                             .lowercase(Locale.ROOT)
