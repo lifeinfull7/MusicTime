@@ -561,18 +561,10 @@ class LibraryAdapter(
             coverFrame.setBackgroundColor(if (t.isDark) 0xFF2D3240.toInt() else tint)
             coverEmojiFallback.visibility = View.VISIBLE
             coverEmojiFallback.text = item.icon
+            // Keep fixed icon permanently on all built-in & custom playlist cards (never overwritten by song covers)
             coverImg.visibility = View.GONE
-            val bindKey = "${item.id}_${item.sampleUris.firstOrNull().orEmpty()}"
-            coverImg.tag = bindKey
-
-            if (item.sampleUris.isNotEmpty()) {
-                AlbumArtLoader.loadFirstEmbeddedAsync(context, item.sampleUris) { bmp ->
-                    if (coverImg.tag == bindKey && bmp != null) {
-                        coverImg.setImageBitmap(bmp)
-                        coverImg.visibility = View.VISIBLE
-                    }
-                }
-            }
+            coverImg.setImageDrawable(null)
+            coverImg.tag = null
 
             titleTv.text = "${item.icon} ${item.title}"
             titleTv.setTextColor(t.textPrimary)
