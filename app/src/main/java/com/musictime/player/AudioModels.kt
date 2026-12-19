@@ -134,6 +134,11 @@ class LocalStore(context: Context) {
         get() = prefs.getBoolean("allow_mix_playback", true)
         set(v) = prefs.edit().putBoolean("allow_mix_playback", v).apply()
 
+    // 跟随系统音量开关：true=跟随系统音量变化，false=不跟随（自动反向补偿保持恒定响度）
+    var followSystemVolume: Boolean
+        get() = prefs.getBoolean("follow_system_volume", true)
+        set(v) = prefs.edit().putBoolean("follow_system_volume", v).apply()
+
     var antiDuckEnabled: Boolean
         get() = prefs.getBoolean("anti_duck", false)
         set(v) = prefs.edit().putBoolean("anti_duck", v).apply()
@@ -494,6 +499,7 @@ class LocalStore(context: Context) {
         val root = JSONObject()
         root.put("auto_scan", autoScanEnabled)
         root.put("allow_mix_playback", allowMixPlayback)
+        root.put("follow_system_volume", followSystemVolume)
         root.put("anti_duck", antiDuckEnabled)
         root.put("auto_play_on_launch", autoPlayOnLaunch)
         root.put("gapless_skip_silence", gaplessSkipSilenceEnabled)
@@ -551,6 +557,7 @@ class LocalStore(context: Context) {
         val ed = prefs.edit()
         if (root.has("auto_scan")) ed.putBoolean("auto_scan", root.getBoolean("auto_scan"))
         if (root.has("allow_mix_playback")) ed.putBoolean("allow_mix_playback", root.getBoolean("allow_mix_playback"))
+        if (root.has("follow_system_volume")) ed.putBoolean("follow_system_volume", root.getBoolean("follow_system_volume"))
         if (root.has("anti_duck")) ed.putBoolean("anti_duck", root.getBoolean("anti_duck"))
         if (root.has("auto_play_on_launch")) ed.putBoolean("auto_play_on_launch", root.getBoolean("auto_play_on_launch"))
         if (root.has("gapless_skip_silence")) ed.putBoolean("gapless_skip_silence", root.getBoolean("gapless_skip_silence"))

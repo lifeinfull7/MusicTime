@@ -162,4 +162,6 @@
     <string name="batch_remove_playlist">移出</string>
     <string name="batch_done_added">已将 %1$d 首加入「%2$s」</string>
     <string name="batch_done_removed">已移出 %1$d 首歌曲</string>
+    <string name="follow_sys_vol_label">跟随系统音量调整</string>
+    <string name="follow_sys_vol_sub">关闭后：调节手机系统音量键时，自动补偿以保持本软件音量稳定</string>
 </resources>

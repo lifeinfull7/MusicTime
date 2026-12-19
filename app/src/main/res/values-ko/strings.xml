@@ -162,4 +162,6 @@
     <string name="batch_remove_playlist">제거</string>
     <string name="batch_done_added">%1$d곡을 %2$s에 추가함</string>
     <string name="batch_done_removed">%1$d곡 제거됨</string>
+    <string name="follow_sys_vol_label">시스템 볼륨 따르기</string>
+    <string name="follow_sys_vol_sub">끄기: 기기 볼륨을 조절해도 앱 출력 음량을 일정하게 유지</string>
 </resources>

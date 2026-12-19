@@ -162,4 +162,6 @@
     <string name="batch_remove_playlist">Remove</string>
     <string name="batch_done_added">Added %1$d tracks to %2$s</string>
     <string name="batch_done_removed">Removed %1$d tracks</string>
+    <string name="follow_sys_vol_label">Follow System Volume</string>
+    <string name="follow_sys_vol_sub">Off = keep MusicTime loudness constant when adjusting phone volume keys</string>
 </resources>

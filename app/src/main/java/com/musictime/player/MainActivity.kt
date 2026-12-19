@@ -101,9 +101,19 @@ class MainActivity : AppCompatActivity() {
     private var isLyricEditorOpen = false
     private var userSeekingProgress = false
 
-    // Batch multi-select state
+    // Anti-misclick state while ViewPager2 is dragging/settling
+    private var pagerScrollState = ViewPager2.SCROLL_STATE_IDLE
+    private var lastPagerScrollEndMs = 0L
+    private fun canAcceptCardClick(): Boolean {
+        return pagerScrollState == ViewPager2.SCROLL_STATE_IDLE &&
+            (System.currentTimeMillis() - lastPagerScrollEndMs) > 130L
+    }
+
+    // Batch multi-select state (supports Tracks, Folders, Artists, Albums!)
     private var isSelectionMode = false
+    private var selectionKind = "TRACK" // "TRACK", "FOLDER", "ARTIST", "ALBUM"
     private val selectedTrackIds = linkedSetOf<String>()
+    private val selectedGroupKeys = linkedSetOf<String>()
 
     // Per-tab drill-down states
     private var selectedPlaylistId: String? = null
@@ -233,12 +243,16 @@ class MainActivity : AppCompatActivity() {
         val adapter = LibraryAdapter(
             context = this@MainActivity,
             onFolderClick = { card ->
-                saveCurrentScrollState(currentScrollKeyForTab(TAB_FOLDERS))
-                selectedFolderPath = card.key
-                renderTab(TAB_FOLDERS, resetScrollToTop = true)
+                if (isSelectionMode && selectionKind == "FOLDER") {
+                    toggleGroupSelection("FOLDER", card.key)
+                } else if (!isSelectionMode) {
+                    saveCurrentScrollState(currentScrollKeyForTab(TAB_FOLDERS))
+                    selectedFolderPath = card.key
+                    renderTab(TAB_FOLDERS, resetScrollToTop = true)
+                }
             },
             onFolderLongClick = { card ->
-                showFolderLongClickMenu(card)
+                enterGroupSelectionMode("FOLDER", card.key)
             },
             onPlaylistClick = { card ->
                 if (card.isCreateAction) {
@@ -252,15 +266,30 @@ class MainActivity : AppCompatActivity() {
             },
             onPlaylistMenuClick = { card -> showCustomPlaylistMenu(card) },
             onArtistClick = { artist ->
-                saveCurrentScrollState(currentScrollKeyForTab(TAB_ARTISTS))
-                selectedArtist = artist
-                renderTab(TAB_ARTISTS, resetScrollToTop = true)
+                if (isSelectionMode && selectionKind == "ARTIST") {
+                    toggleGroupSelection("ARTIST", artist)
+                } else if (!isSelectionMode) {
+                    saveCurrentScrollState(currentScrollKeyForTab(TAB_ARTISTS))
+                    selectedArtist = artist
+                    renderTab(TAB_ARTISTS, resetScrollToTop = true)
+                }
+            },
+            onArtistLongClick = { artist ->
+                enterGroupSelectionMode("ARTIST", artist)
             },
             onAlbumClick = { album ->
-                saveCurrentScrollState(currentScrollKeyForTab(TAB_ALBUMS))
-                selectedAlbum = album
-                renderTab(TAB_ALBUMS, resetScrollToTop = true)
+                if (isSelectionMode && selectionKind == "ALBUM") {
+                    toggleGroupSelection("ALBUM", album)
+                } else if (!isSelectionMode) {
+                    saveCurrentScrollState(currentScrollKeyForTab(TAB_ALBUMS))
+                    selectedAlbum = album
+                    renderTab(TAB_ALBUMS, resetScrollToTop = true)
+                }
             },
+            onAlbumLongClick = { album ->
+                enterGroupSelectionMode("ALBUM", album)
+            },
+            canClick = { canAcceptCardClick() },
             onTrackClick = { track, queueIdx ->
                 if (isSelectionMode) {
                     toggleTrackSelection(track.id)
@@ -310,7 +339,12 @@ class MainActivity : AppCompatActivity() {
             subBackBar.addView(subBackBtn)
             subBackBar.addView(subBackTitle)
             root.addView(subBackBar)
-            root.addView(recycler)
+            val swipeHost = DirectionalSwipeHost(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            }
+            recycler.layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            swipeHost.addView(recycler)
+            root.addView(swipeHost)
         }
     }
 
@@ -342,6 +376,7 @@ class MainActivity : AppCompatActivity() {
             musicService = binder.getService()
             serviceBound = true
             musicService?.setMixPlaybackEnabled(store.allowMixPlayback)
+            musicService?.setFollowSystemVolume(store.followSystemVolume)
             musicService?.setAntiDuckMode(store.antiDuckEnabled)
             musicService?.setGaplessSkipSilence(store.gaplessSkipSilenceEnabled)
             musicService?.setPlaybackSpeedAndPitch(store.playbackSpeed, store.playbackPitch)
@@ -445,7 +480,8 @@ class MainActivity : AppCompatActivity() {
                     store.importAllFromJson(json)
                     applyTheme()
                     musicService?.setMixPlaybackEnabled(store.allowMixPlayback)
-                    musicService?.setAntiDuckMode(store.antiDuckEnabled)
+                    musicService?.setFollowSystemVolume(store.followSystemVolume)
+            musicService?.setAntiDuckMode(store.antiDuckEnabled)
                     musicService?.setGaplessSkipSilence(store.gaplessSkipSilenceEnabled)
                     musicService?.setPlaybackSpeedAndPitch(store.playbackSpeed, store.playbackPitch)
                     musicService?.setIndependentVolume(store.volumePercent)
@@ -741,10 +777,15 @@ class MainActivity : AppCompatActivity() {
         viewPager = ViewPager2(this).apply {
             orientation = ViewPager2.ORIENTATION_HORIZONTAL
             offscreenPageLimit = 4
-            runCatching { val rvField = ViewPager2::class.java.getDeclaredField("mRecyclerView"); rvField.isAccessible = true; val innerRv = rvField.get(this) as RecyclerView; val slopField = RecyclerView::class.java.getDeclaredField("mTouchSlop"); slopField.isAccessible = true; val slop = slopField.getInt(innerRv); slopField.setInt(innerRv, (slop * 2.2f).toInt()); innerRv.setItemViewCacheSize(5) }
             adapter = TabPagerAdapter()
             setCurrentItem(currentTabIndex, false)
             registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
+                override fun onPageScrollStateChanged(state: Int) {
+                    if (pagerScrollState != ViewPager2.SCROLL_STATE_IDLE && state == ViewPager2.SCROLL_STATE_IDLE) {
+                        lastPagerScrollEndMs = System.currentTimeMillis()
+                    }
+                    pagerScrollState = state
+                }
                 override fun onPageSelected(position: Int) {
                     currentTabIndex = position
                     updateTabPillsVisual()
@@ -761,7 +802,9 @@ class MainActivity : AppCompatActivity() {
             onPlaylistClick = {},
             onPlaylistMenuClick = {},
             onArtistClick = {},
+            onArtistLongClick = {},
             onAlbumClick = {},
+            onAlbumLongClick = {},
             onTrackClick = { track, queueIdx ->
                 if (isSelectionMode) {
                     toggleTrackSelection(track.id)
@@ -910,12 +953,14 @@ class MainActivity : AppCompatActivity() {
         }
         val batchAllBtn = batchBtn(getString(R.string.batch_select_all)) { selectAllInCurrentView() }
         val batchAddPlBtn = batchBtn(getString(R.string.batch_add_playlist)) { showBatchAddToPlaylistDialog() }
+        val batchPlayNextBtn = batchBtn(getString(R.string.play_next_action)) { batchPlayNext() }
         val batchQueueBtn = batchBtn(getString(R.string.batch_add_queue)) { batchAddToQueue() }
         batchRemovePlBtn = batchBtn(getString(R.string.batch_remove_playlist)) { batchRemoveFromCurrentPlaylist() }
         val batchExitBtn = batchBtn(getString(R.string.cancel)) { exitSelectionMode() }
 
         batchBtnRow.addView(batchAllBtn)
         batchBtnRow.addView(batchAddPlBtn)
+        batchBtnRow.addView(batchPlayNextBtn)
         batchBtnRow.addView(batchQueueBtn)
         batchBtnRow.addView(batchRemovePlBtn)
         batchBtnRow.addView(batchExitBtn)
@@ -930,11 +975,23 @@ class MainActivity : AppCompatActivity() {
 
     private fun enterSelectionMode(firstTrackId: String) {
         isSelectionMode = true
+        selectionKind = "TRACK"
+        selectedGroupKeys.clear()
         selectedTrackIds.clear()
         selectedTrackIds.add(firstTrackId)
         updateBatchBarVisibility()
         renderAllTabs(preserveScroll = true)
         if (searchQuery.isNotEmpty()) updateSearchOverlay()
+    }
+
+    private fun enterGroupSelectionMode(kind: String, firstKey: String) {
+        isSelectionMode = true
+        selectionKind = kind
+        selectedTrackIds.clear()
+        selectedGroupKeys.clear()
+        selectedGroupKeys.add(firstKey)
+        updateBatchBarVisibility()
+        renderAllTabs(preserveScroll = true)
     }
 
     private fun toggleTrackSelection(trackId: String) {
@@ -948,12 +1005,41 @@ class MainActivity : AppCompatActivity() {
         if (searchQuery.isNotEmpty()) updateSearchOverlay()
     }
 
+    private fun toggleGroupSelection(kind: String, key: String) {
+        if (selectionKind != kind) return
+        if (selectedGroupKeys.contains(key)) selectedGroupKeys.remove(key) else selectedGroupKeys.add(key)
+        if (selectedGroupKeys.isEmpty()) {
+            exitSelectionMode()
+            return
+        }
+        updateBatchBarVisibility()
+        renderAllTabs(preserveScroll = true)
+    }
+
     private fun exitSelectionMode() {
         isSelectionMode = false
+        selectionKind = "TRACK"
         selectedTrackIds.clear()
+        selectedGroupKeys.clear()
         updateBatchBarVisibility()
         renderAllTabs(preserveScroll = true)
         if (searchQuery.isNotEmpty()) updateSearchOverlay()
+    }
+
+    private fun resolveSelectedTracks(): List<Track> {
+        return when (selectionKind) {
+            "TRACK" -> allTracks.filter { it.id in selectedTrackIds }
+            "FOLDER" -> allTracks.filter { tr ->
+                val fp = tr.folderPath.ifBlank { tr.folderName }.trim('/')
+                selectedGroupKeys.any { k ->
+                    val nk = k.trim('/')
+                    fp == nk || fp.startsWith("$nk/")
+                }
+            }
+            "ARTIST" -> allTracks.filter { it.artist in selectedGroupKeys }
+            "ALBUM" -> allTracks.filter { it.album in selectedGroupKeys }
+            else -> emptyList()
+        }
     }
 
     private fun updateBatchBarVisibility() {
@@ -965,8 +1051,10 @@ class MainActivity : AppCompatActivity() {
         miniBar.visibility = View.GONE
         batchBar.visibility = View.VISIBLE
         batchBar.background = roundedBg(theme().accent, 22)
-        batchCountTv.text = getString(R.string.batch_selected_count, selectedTrackIds.size)
-        val inEditablePlaylist = currentTabIndex == TAB_PLAYLISTS &&
+        val count = if (selectionKind == "TRACK") selectedTrackIds.size else selectedGroupKeys.size
+        batchCountTv.text = getString(R.string.batch_selected_count, count)
+        val inEditablePlaylist = selectionKind == "TRACK" &&
+            currentTabIndex == TAB_PLAYLISTS &&
             selectedPlaylistId != null &&
             selectedPlaylistId != SMART_RECENT &&
             selectedPlaylistId != SMART_MOST &&
@@ -975,6 +1063,23 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun selectAllInCurrentView() {
+        if (selectionKind != "TRACK") {
+            val allKeys = when (selectionKind) {
+                "ARTIST" -> allTracks.map { it.artist }.distinct()
+                "ALBUM" -> allTracks.map { it.album }.distinct()
+                "FOLDER" -> allTracks.map { it.folderPath.ifBlank { it.folderName } }.distinct()
+                else -> emptyList()
+            }
+            if (allKeys.isEmpty()) return
+            if (allKeys.all { it in selectedGroupKeys }) {
+                exitSelectionMode()
+            } else {
+                selectedGroupKeys.addAll(allKeys)
+                updateBatchBarVisibility()
+                renderAllTabs(preserveScroll = true)
+            }
+            return
+        }
         val visibleTracks = if (searchQuery.isNotEmpty()) {
             searchRenderedQueue
         } else {
@@ -994,33 +1099,56 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showBatchAddToPlaylistDialog() {
-        if (selectedTrackIds.isEmpty()) return
+        val targetTracks = resolveSelectedTracks()
+        if (targetTracks.isEmpty()) return
+        val targetIds = targetTracks.map { it.id }
         val builtIns = PlaylistTag.values()
         val customs = store.getCustomPlaylists()
         val items = mutableListOf<String>()
-        builtIns.forEach { tag -> items.add("${tag.icon} ${getString(tag.labelResId)}") }
-        customs.forEach { cp -> items.add("${cp.icon} ${cp.name}") }
+        items.add("➕ ${getString(R.string.create_playlist)}")
+        builtIns.forEach { tag ->
+            val cnt = store.getPlaylistIds(tag).size
+            items.add("${tag.icon} ${getString(tag.labelResId)} ($cnt)")
+        }
+        customs.forEach { cp ->
+            val cnt = store.getCustomPlaylistTrackIds(cp.id).size
+            items.add("${cp.icon} ${cp.name} ($cnt)")
+        }
 
         AlertDialog.Builder(this)
-            .setTitle(getString(R.string.batch_add_playlist))
+            .setTitle(getString(R.string.add_to_playlist))
             .setItems(items.toTypedArray()) { _, which ->
-                val count = selectedTrackIds.size
-                if (which < builtIns.size) {
-                    val tag = builtIns[which]
-                    store.addTracksToPlaylistTag(tag, selectedTrackIds)
-                    Toast.makeText(this, getString(R.string.batch_done_added, count, getString(tag.labelResId)), Toast.LENGTH_SHORT).show()
-                } else {
-                    val cp = customs[which - builtIns.size]
-                    store.addTracksToCustomPlaylist(cp.id, selectedTrackIds)
-                    Toast.makeText(this, getString(R.string.batch_done_added, count, cp.name), Toast.LENGTH_SHORT).show()
+                when {
+                    which == 0 -> {
+                        showCreateOrEditPlaylistDialog(null)
+                    }
+                    which <= builtIns.size -> {
+                        val tag = builtIns[which - 1]
+                        store.addTracksToPlaylistTag(tag, targetIds)
+                        Toast.makeText(this, getString(R.string.batch_done_added, targetIds.size, getString(tag.labelResId)), Toast.LENGTH_SHORT).show()
+                        exitSelectionMode()
+                    }
+                    else -> {
+                        val cp = customs[which - 1 - builtIns.size]
+                        store.addTracksToCustomPlaylist(cp.id, targetIds)
+                        Toast.makeText(this, getString(R.string.batch_done_added, targetIds.size, cp.name), Toast.LENGTH_SHORT).show()
+                        exitSelectionMode()
+                    }
                 }
-                exitSelectionMode()
             }
             .show()
     }
 
+    private fun batchPlayNext() {
+        val tracks = resolveSelectedTracks()
+        if (tracks.isEmpty()) return
+        musicService?.playNextList(tracks)
+        Toast.makeText(this, getString(R.string.play_next_done), Toast.LENGTH_SHORT).show()
+        exitSelectionMode()
+    }
+
     private fun batchAddToQueue() {
-        val tracks = allTracks.filter { it.id in selectedTrackIds }
+        val tracks = resolveSelectedTracks()
         if (tracks.isEmpty()) return
         musicService?.addTracksToQueueEnd(tracks)
         Toast.makeText(this, getString(R.string.added_to_queue_count, tracks.size), Toast.LENGTH_SHORT).show()
@@ -2220,6 +2348,16 @@ class MainActivity : AppCompatActivity() {
         ) { checked ->
             store.allowMixPlayback = checked
             musicService?.setMixPlaybackEnabled(checked)
+        }
+        addDivider(playbackCard)
+        addSwitchRow(
+            playbackCard,
+            getString(R.string.follow_sys_vol_label),
+            getString(R.string.follow_sys_vol_sub),
+            store.followSystemVolume
+        ) { checked ->
+            store.followSystemVolume = checked
+            musicService?.setFollowSystemVolume(checked)
         }
         addDivider(playbackCard)
         addSwitchRow(
@@ -3556,6 +3694,8 @@ class MainActivity : AppCompatActivity() {
                             count = list.size,
                             preview1 = list.getOrNull(0)?.let { "♪ ${it.title}" },
                             preview2 = list.getOrNull(1)?.let { "♪ ${it.title}" },
+                            isSelectionMode = isSelectionMode && selectionKind == "FOLDER",
+                            isSelected = isSelectionMode && selectionKind == "FOLDER" && fullPath in selectedGroupKeys,
                             indexLetter = PinyinIndexer.initialLetter(leafName)
                         )
                     )
@@ -3634,6 +3774,8 @@ class MainActivity : AppCompatActivity() {
                     count = subtreeTracks.size,
                     preview1 = p1,
                     preview2 = p2,
+                    isSelectionMode = isSelectionMode && selectionKind == "FOLDER",
+                    isSelected = isSelectionMode && selectionKind == "FOLDER" && childFullPath in selectedGroupKeys,
                     indexLetter = PinyinIndexer.initialLetter(displayName)
                 )
             )
@@ -3684,6 +3826,8 @@ class MainActivity : AppCompatActivity() {
                         preview1 = list.getOrNull(0)?.title,
                         preview2 = list.getOrNull(1)?.title,
                         sampleUris = list.take(4).map { it.uriString },
+                        isSelectionMode = isSelectionMode && selectionKind == "ARTIST",
+                        isSelected = isSelectionMode && selectionKind == "ARTIST" && artistName in selectedGroupKeys,
                         indexLetter = PinyinIndexer.initialLetter(artistName)
                     )
                 )
@@ -3728,6 +3872,8 @@ class MainActivity : AppCompatActivity() {
                         preview2 = list.getOrNull(1)?.title,
                         sampleUris = list.take(4).map { it.uriString },
                         colorSeed = idx,
+                        isSelectionMode = isSelectionMode && selectionKind == "ALBUM",
+                        isSelected = isSelectionMode && selectionKind == "ALBUM" && albumName in selectedGroupKeys,
                         indexLetter = PinyinIndexer.initialLetter(albumName)
                     )
                 )

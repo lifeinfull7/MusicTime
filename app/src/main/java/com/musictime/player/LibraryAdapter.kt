@@ -38,6 +38,8 @@ sealed class LibraryItem {
         val count: Int,
         val preview1: String?,
         val preview2: String?,
+        val isSelectionMode: Boolean = false,
+        val isSelected: Boolean = false,
         override val indexLetter: String
     ) : LibraryItem()
 
@@ -60,6 +62,8 @@ sealed class LibraryItem {
         val preview1: String?,
         val preview2: String?,
         val sampleUris: List<String>,
+        val isSelectionMode: Boolean = false,
+        val isSelected: Boolean = false,
         override val indexLetter: String
     ) : LibraryItem()
 
@@ -70,6 +74,8 @@ sealed class LibraryItem {
         val preview2: String?,
         val sampleUris: List<String>,
         val colorSeed: Int,
+        val isSelectionMode: Boolean = false,
+        val isSelected: Boolean = false,
         override val indexLetter: String
     ) : LibraryItem()
 
@@ -94,7 +100,10 @@ class LibraryAdapter(
     private val onPlaylistClick: (LibraryItem.PlaylistCard) -> Unit,
     private val onPlaylistMenuClick: (LibraryItem.PlaylistCard) -> Unit,
     private val onArtistClick: (String) -> Unit,
+    private val onArtistLongClick: (String) -> Unit,
     private val onAlbumClick: (String) -> Unit,
+    private val onAlbumLongClick: (String) -> Unit,
+    private val canClick: () -> Boolean = { true },
     private val onTrackClick: (Track, Int) -> Unit,
     private val onTrackLongClick: (Track) -> Unit,
     private val onTrackMenuClick: (Track) -> Unit
@@ -182,6 +191,23 @@ class LibraryAdapter(
     private val circleOutline = object : ViewOutlineProvider() {
         override fun getOutline(view: View, outline: Outline) {
             outline.setOval(0, 0, view.width, view.height)
+        }
+    }
+
+    private fun styleSelectBadge(badge: ImageView, isSelectionMode: Boolean, isSelected: Boolean, accent: Int) {
+        if (!isSelectionMode) {
+            badge.visibility = View.GONE
+            return
+        }
+        badge.visibility = View.VISIBLE
+        if (isSelected) {
+            badge.setImageResource(R.drawable.ic_check_circle)
+            badge.setColorFilter(accent)
+            badge.background = roundedBg(Color.WHITE, 14)
+        } else {
+            badge.setImageDrawable(null)
+            badge.clearColorFilter()
+            badge.background = roundedBg(0x44FFFFFF, 14, 0xAA888888.toInt())
         }
     }
 
@@ -311,9 +337,16 @@ class LibraryAdapter(
     }
 
     inner class FolderVH(val root: LinearLayout) : RecyclerView.ViewHolder(root) {
+        private val iconWrap = FrameLayout(context).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(66)).apply { bottomMargin = dp(6) }
+        }
         private val icon = ImageView(context).apply {
             setImageResource(R.drawable.ic_folder_solid)
-            layoutParams = LinearLayout.LayoutParams(dp(74), dp(62)).apply { bottomMargin = dp(8) }
+            layoutParams = FrameLayout.LayoutParams(dp(74), dp(62), Gravity.START or Gravity.CENTER_VERTICAL)
+        }
+        private val selectBadge = ImageView(context).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(24), dp(24), Gravity.TOP or Gravity.START)
+            visibility = View.GONE
         }
         private val nameTv = TextView(context).apply {
             typeface = Typeface.DEFAULT_BOLD
@@ -333,15 +366,18 @@ class LibraryAdapter(
             setPadding(0, dp(2), 0, 0)
         }
         init {
-            root.addView(icon)
+            iconWrap.addView(icon)
+            iconWrap.addView(selectBadge)
+            root.addView(iconWrap)
             root.addView(nameTv)
             root.addView(prev1)
             root.addView(prev2)
         }
         fun bind(item: LibraryItem.FolderCard, t: ThemePreset, cardBg: Int) {
-            root.background = roundedBg(cardBg, 18)
+            root.background = roundedBg(cardBg, 18, if (item.isSelected) t.accent else 0)
             root.elevation = dp(1).toFloat()
             icon.setColorFilter(t.accent)
+            styleSelectBadge(selectBadge, item.isSelectionMode, item.isSelected, t.accent)
             nameTv.text = item.displayName
             nameTv.setTextColor(t.textPrimary)
             nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(14.5f))
@@ -365,7 +401,7 @@ class LibraryAdapter(
                 prev2.visibility = View.INVISIBLE
                 prev2.text = " "
             }
-            root.setOnClickListener { onFolderClick(item) }
+            root.setOnClickListener { if (canClick()) onFolderClick(item) }
             root.setOnLongClickListener {
                 onFolderLongClick(item)
                 true
@@ -441,7 +477,7 @@ class LibraryAdapter(
                 prev1.setTextColor(t.textSecondary)
                 prev1.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(11.5f))
                 prev2.text = " "
-                root.setOnClickListener { onPlaylistClick(item) }
+                root.setOnClickListener { if (canClick()) onPlaylistClick(item) }
                 root.setOnLongClickListener(null)
                 return
             }
@@ -493,11 +529,20 @@ class LibraryAdapter(
                 moreBtn.visibility = View.GONE
                 root.setOnLongClickListener(null)
             }
-            root.setOnClickListener { onPlaylistClick(item) }
+            root.setOnClickListener { if (canClick()) onPlaylistClick(item) }
         }
     }
 
     inner class ArtistVH(val root: LinearLayout) : RecyclerView.ViewHolder(root) {
+        private val topWrap = FrameLayout(context).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(10)
+            }
+        }
+        private val selectBadge = ImageView(context).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(24), dp(24), Gravity.TOP or Gravity.START)
+            visibility = View.GONE
+        }
         private val avatarBox = FrameLayout(context).apply {
             layoutParams = LinearLayout.LayoutParams(dp(116), dp(116)).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
@@ -536,13 +581,16 @@ class LibraryAdapter(
         init {
             avatarBox.addView(avatarFallback)
             avatarBox.addView(avatarImg)
-            root.addView(avatarBox)
+            topWrap.addView(avatarBox)
+            topWrap.addView(selectBadge)
+            root.addView(topWrap)
             root.addView(nameTv)
             root.addView(prev1)
             root.addView(prev2)
         }
         fun bind(item: LibraryItem.ArtistCard, t: ThemePreset, cardBg: Int) {
-            root.background = roundedBg(cardBg, 18)
+            root.background = roundedBg(cardBg, 18, if (item.isSelected) t.accent else 0)
+            styleSelectBadge(selectBadge, item.isSelectionMode, item.isSelected, t.accent)
             root.elevation = dp(1).toFloat()
             val tint = MusicThemes.ALBUM_PASTELS[abs(item.artistName.hashCode()) % MusicThemes.ALBUM_PASTELS.size]
             avatarBox.setBackgroundColor(if (t.isDark) 0xFF2D3240.toInt() else tint)
@@ -568,7 +616,11 @@ class LibraryAdapter(
             prev2.text = if (item.preview2 != null) "♪ ${item.preview2}" else " "
             prev2.setTextColor(t.textSecondary)
             prev2.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(11.5f))
-            root.setOnClickListener { onArtistClick(item.artistName) }
+            root.setOnClickListener { if (canClick()) onArtistClick(item.artistName) }
+            root.setOnLongClickListener {
+                onArtistLongClick(item.artistName)
+                true
+            }
         }
     }
 
@@ -592,6 +644,12 @@ class LibraryAdapter(
         private val discImg = ImageView(context).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
             layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        private val selectBadge = ImageView(context).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(24), dp(24), Gravity.TOP or Gravity.START).apply {
+                setMargins(dp(8), dp(8), 0, 0)
+            }
+            visibility = View.GONE
         }
         private val body = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -618,6 +676,7 @@ class LibraryAdapter(
             discBox.addView(discFallback)
             discBox.addView(discImg)
             topPastelBox.addView(discBox)
+            topPastelBox.addView(selectBadge)
             body.addView(nameTv)
             body.addView(prev1)
             body.addView(prev2)
@@ -625,7 +684,8 @@ class LibraryAdapter(
             root.addView(body)
         }
         fun bind(item: LibraryItem.AlbumCard, t: ThemePreset, cardBg: Int) {
-            root.background = roundedBg(cardBg, 18)
+            root.background = roundedBg(cardBg, 18, if (item.isSelected) t.accent else 0)
+            styleSelectBadge(selectBadge, item.isSelectionMode, item.isSelected, t.accent)
             root.elevation = dp(1).toFloat()
             val pastel = MusicThemes.ALBUM_PASTELS[abs(item.colorSeed) % MusicThemes.ALBUM_PASTELS.size]
             topPastelBox.setBackgroundColor(if (t.isDark) 0xFF2B3140.toInt() else pastel)
@@ -652,7 +712,11 @@ class LibraryAdapter(
             prev2.text = if (item.preview2 != null) "♪ ${item.preview2}" else " "
             prev2.setTextColor(t.textSecondary)
             prev2.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(11.5f))
-            root.setOnClickListener { onAlbumClick(item.albumName) }
+            root.setOnClickListener { if (canClick()) onAlbumClick(item.albumName) }
+            root.setOnLongClickListener {
+                onAlbumLongClick(item.albumName)
+                true
+            }
         }
     }
 
@@ -732,7 +796,7 @@ class LibraryAdapter(
                 menuBtn.setOnClickListener { onTrackMenuClick(item.track) }
             }
 
-            root.setOnClickListener { onTrackClick(item.track, item.queueIndex) }
+            root.setOnClickListener { if (canClick()) onTrackClick(item.track, item.queueIndex) }
             root.setOnLongClickListener {
                 onTrackLongClick(item.track)
                 true
