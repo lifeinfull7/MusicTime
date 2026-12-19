@@ -1,6 +1,7 @@
 package com.musictime.player
 
 import android.Manifest
+import android.app.Dialog
 import android.app.StatusBarManager
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -215,37 +216,47 @@ class MainActivity : AppCompatActivity() {
     private var lyricExportTargetTrack: Track? = null
 
     inner class TabPageHolder(val tabIndex: Int) {
-        val root = LinearLayout(this@MainActivity).apply {
-            orientation = LinearLayout.VERTICAL
+        val swipeHost = DirectionalSwipeHost(this@MainActivity).apply {
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
-        val subBackBar = LinearLayout(this@MainActivity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(4), dp(10), dp(6))
-            visibility = View.GONE
-        }
-        val subBackBtn = ImageView(this@MainActivity).apply {
-            setImageResource(R.drawable.ic_back)
-            setPadding(dp(6), dp(6), dp(10), dp(6))
-            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
-            setOnClickListener { stepBackInTab(tabIndex) }
-        }
-        val subBackTitle = TextView(this@MainActivity).apply {
-            typeface = Typeface.DEFAULT_BOLD
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, scaledSp(16f))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val swipeHost = DirectionalSwipeHost(this@MainActivity).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-        }
+        val root: ViewGroup get() = swipeHost
 
         inner class LayerView(val key: String) {
+            val isRootLayer: Boolean = key.startsWith("ROOT")
+
+            val panel = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                isClickable = true
+                isFocusable = true
+                setBackgroundColor(theme().pageBg)
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            }
+            val subBackBar = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(10), dp(4), dp(10), dp(6))
+                visibility = if (isRootLayer) View.GONE else View.VISIBLE
+            }
+            val subBackBtn = ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_back)
+                setPadding(dp(6), dp(6), dp(10), dp(6))
+                layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+                setOnClickListener { stepBackInTab(tabIndex) }
+            }
+            val subBackTitle = TextView(this@MainActivity).apply {
+                typeface = Typeface.DEFAULT_BOLD
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, scaledSp(16f))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            var renderedQueue: List<Track> = emptyList()
             val adapter = LibraryAdapter(
                 context = this@MainActivity,
                 onFolderClick = { card ->
@@ -319,45 +330,57 @@ class MainActivity : AppCompatActivity() {
                 setPadding(dp(10), dp(2), dp(4), dp(12))
                 clipToPadding = false
                 itemAnimator = null
-                layoutParams = FrameLayout.LayoutParams(
+                layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
+                    0,
+                    1f
                 )
+            }
+
+            init {
+                subBackBar.addView(subBackBtn)
+                subBackBar.addView(subBackTitle)
+                panel.addView(subBackBar)
+                panel.addView(recycler)
             }
         }
 
         private val layerMap = LinkedHashMap<String, LayerView>()
         private var activeKey: String = "ROOT"
-        var renderedQueue: List<Track> = emptyList()
 
         private fun getOrCreateLayer(key: String): LayerView {
             return layerMap.getOrPut(key) {
                 LayerView(key).also { lv ->
-                    lv.recycler.visibility = View.GONE
-                    swipeHost.addView(lv.recycler)
+                    // Add directly on top as opaque overlay so underlying layers NEVER hide or resize!
+                    swipeHost.addView(lv.panel)
                 }
+            }
+        }
+
+        fun applyThemeToAllLayers(t: ThemePreset) {
+            for (lv in layerMap.values) {
+                lv.panel.setBackgroundColor(t.pageBg)
+                lv.subBackBtn.setColorFilter(t.textPrimary)
+                lv.subBackTitle.setTextColor(t.textPrimary)
             }
         }
 
         fun switchToLayer(targetKey: String, dropKey: String? = null) {
             if (dropKey != null && dropKey != targetKey) {
                 layerMap.remove(dropKey)?.let { old ->
-                    swipeHost.removeView(old.recycler)
+                    swipeHost.removeView(old.panel)
                 }
             }
             val target = getOrCreateLayer(targetKey)
-            for ((k, lv) in layerMap) {
-                lv.recycler.visibility = if (k == targetKey) View.VISIBLE else View.GONE
-            }
+            target.panel.visibility = View.VISIBLE
+            target.panel.bringToFront()
             activeKey = targetKey
-            // Keep cache lean (retain current root + active hierarchy)
             if (layerMap.size > 10) {
-                val rootPrefix = "ROOT"
                 val iter = layerMap.entries.iterator()
                 while (iter.hasNext() && layerMap.size > 10) {
                     val e = iter.next()
-                    if (e.key != activeKey && !e.key.startsWith(rootPrefix)) {
-                        swipeHost.removeView(e.value.recycler)
+                    if (e.key != activeKey && !e.key.startsWith("ROOT")) {
+                        swipeHost.removeView(e.value.panel)
                         iter.remove()
                     }
                 }
@@ -366,20 +389,24 @@ class MainActivity : AppCompatActivity() {
 
         fun clearAllLayers() {
             for (lv in layerMap.values) {
-                swipeHost.removeView(lv.recycler)
+                swipeHost.removeView(lv.panel)
             }
             layerMap.clear()
         }
 
-        val adapter: LibraryAdapter get() = getOrCreateLayer(activeKey).adapter
-        val gridManager: GridLayoutManager get() = getOrCreateLayer(activeKey).gridManager
-        val recycler: RecyclerView get() = getOrCreateLayer(activeKey).recycler
+        val activeLayer: LayerView get() = getOrCreateLayer(activeKey)
+        val subBackBar: LinearLayout get() = activeLayer.subBackBar
+        val subBackBtn: ImageView get() = activeLayer.subBackBtn
+        val subBackTitle: TextView get() = activeLayer.subBackTitle
+        val adapter: LibraryAdapter get() = activeLayer.adapter
+        val gridManager: GridLayoutManager get() = activeLayer.gridManager
+        val recycler: RecyclerView get() = activeLayer.recycler
+        var renderedQueue: List<Track>
+            get() = activeLayer.renderedQueue
+            set(v) { activeLayer.renderedQueue = v }
 
         init {
-            subBackBar.addView(subBackBtn)
-            subBackBar.addView(subBackTitle)
-            root.addView(subBackBar)
-            root.addView(swipeHost)
+            swipeHost.activeScrollableProvider = { activeLayer.recycler }
             switchToLayer(currentScrollKeyForTab(tabIndex))
         }
     }
@@ -658,7 +685,7 @@ class MainActivity : AppCompatActivity() {
                                 Toast.makeText(this, getString(R.string.copied_toast), Toast.LENGTH_SHORT).show()
                             }
                             .setNegativeButton(getString(R.string.ok), null)
-                            .show()
+                            .showClean()
                     }
                 }, 600L)
             }
@@ -731,6 +758,127 @@ class MainActivity : AppCompatActivity() {
             setColor(color)
             cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
         }
+    }
+
+    private fun AlertDialog.Builder.showClean(): AlertDialog {
+        val d = create()
+        d.setCancelable(true)
+        d.setCanceledOnTouchOutside(true)
+        d.show()
+        return d
+    }
+
+    // Touch-outside-to-dismiss action sheet (clicking ANY dimmed area outside immediately closes!)
+    private fun showActionSheet(
+        title: String?,
+        items: List<String>,
+        onSelect: (Int) -> Unit
+    ) {
+        val t = theme()
+        val dialog = Dialog(this, android.R.style.Theme_Translucent_NoTitleBar)
+        dialog.setCancelable(true)
+        dialog.setCanceledOnTouchOutside(true)
+
+        val scrim = FrameLayout(this).apply {
+            setBackgroundColor(0x66000000)
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setOnClickListener { dialog.dismiss() }
+        }
+
+        val cardBg = if (t.isDark) 0xFF1F232C.toInt() else 0xFFFFFFFF.toInt()
+        val divColor = if (t.isDark) 0x22FFFFFF else 0x14000000
+        val maxSheetHeight = (resources.displayMetrics.heightPixels * 0.64f).toInt()
+
+        val sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = topRoundedBg(cardBg, 22)
+            setPadding(0, dp(10), 0, dp(14))
+            isClickable = true
+            isFocusable = true
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+            )
+        }
+
+        // Handle pill
+        sheet.addView(View(this).apply {
+            background = roundedBg(if (t.isDark) 0x44FFFFFF else 0x33000000, 4)
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(4)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(8)
+            }
+        })
+
+        if (!title.isNullOrBlank()) {
+            sheet.addView(TextView(this).apply {
+                text = title
+                typeface = Typeface.DEFAULT_BOLD
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                setTextColor(t.textPrimary)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, scaledSp(16.5f))
+                setPadding(dp(20), dp(6), dp(20), dp(12))
+            })
+            sheet.addView(View(this).apply {
+                setBackgroundColor(divColor)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1)
+            })
+        }
+
+        val listBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        items.forEachIndexed { idx, label ->
+            listBox.addView(TextView(this).apply {
+                text = label
+                setTextColor(t.textPrimary)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, scaledSp(15.5f))
+                setPadding(dp(22), dp(14), dp(22), dp(14))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+                setOnClickListener {
+                    dialog.dismiss()
+                    onSelect(idx)
+                }
+            })
+        }
+
+        val scroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = true
+            addView(listBox)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        sheet.addView(scroll)
+
+        // Cap sheet height so there is always plenty of dimmed area above to tap and dismiss
+        sheet.addOnLayoutChangeListener { v, _, top, _, bottom, _, _, _, _ ->
+            if (bottom - top > maxSheetHeight) {
+                val lp = v.layoutParams
+                if (lp.height != maxSheetHeight) {
+                    lp.height = maxSheetHeight
+                    v.layoutParams = lp
+                }
+            }
+        }
+
+        scrim.addView(sheet)
+        dialog.setContentView(scrim)
+        dialog.window?.setLayout(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        )
+        dialog.show()
     }
 
     private fun buildRootUi() {
@@ -1197,28 +1345,25 @@ class MainActivity : AppCompatActivity() {
             items.add("${cp.icon} ${cp.name} ($cnt)")
         }
 
-        AlertDialog.Builder(this)
-            .setTitle(getString(R.string.add_to_playlist))
-            .setItems(items.toTypedArray()) { _, which ->
-                when {
-                    which == 0 -> {
-                        showCreateOrEditPlaylistDialog(null)
-                    }
-                    which <= builtIns.size -> {
-                        val tag = builtIns[which - 1]
-                        store.addTracksToPlaylistTag(tag, targetIds)
-                        Toast.makeText(this, getString(R.string.batch_done_added, targetIds.size, getString(tag.labelResId)), Toast.LENGTH_SHORT).show()
-                        exitSelectionMode()
-                    }
-                    else -> {
-                        val cp = customs[which - 1 - builtIns.size]
-                        store.addTracksToCustomPlaylist(cp.id, targetIds)
-                        Toast.makeText(this, getString(R.string.batch_done_added, targetIds.size, cp.name), Toast.LENGTH_SHORT).show()
-                        exitSelectionMode()
-                    }
+        showActionSheet(getString(R.string.add_to_playlist), items) { which ->
+            when {
+                which == 0 -> {
+                    showCreateOrEditPlaylistDialog(null)
+                }
+                which <= builtIns.size -> {
+                    val tag = builtIns[which - 1]
+                    store.addTracksToPlaylistTag(tag, targetIds)
+                    Toast.makeText(this, getString(R.string.batch_done_added, targetIds.size, getString(tag.labelResId)), Toast.LENGTH_SHORT).show()
+                    exitSelectionMode()
+                }
+                else -> {
+                    val cp = customs[which - 1 - builtIns.size]
+                    store.addTracksToCustomPlaylist(cp.id, targetIds)
+                    Toast.makeText(this, getString(R.string.batch_done_added, targetIds.size, cp.name), Toast.LENGTH_SHORT).show()
+                    exitSelectionMode()
                 }
             }
-            .show()
+        }
     }
 
     private fun batchPlayNext() {
@@ -1978,7 +2123,7 @@ class MainActivity : AppCompatActivity() {
                 updateSpeedPillText()
             }
             .setPositiveButton(getString(R.string.ok), null)
-            .show()
+            .showClean()
     }
 
     private fun showQueueDialog() {
@@ -2044,7 +2189,10 @@ class MainActivity : AppCompatActivity() {
             .setTitle("${getString(R.string.play_queue_title)} (${q.size})")
             .setView(rv)
             .setPositiveButton(getString(R.string.ok), null)
-            .create()
+            .create().apply {
+                setCancelable(true)
+                setCanceledOnTouchOutside(true)
+            }
         dialog.show()
     }
 
@@ -2594,7 +2742,7 @@ class MainActivity : AppCompatActivity() {
             .setTitle(getString(R.string.history_stats_title))
             .setMessage(sb.toString().trim())
             .setPositiveButton(getString(R.string.ok), null)
-            .show()
+            .showClean()
     }
 
     private fun showDurationFilterDialog() {
@@ -2612,7 +2760,7 @@ class MainActivity : AppCompatActivity() {
                 reloadLibraryAsync()
                 if (isSettingsOpen) renderSettingsContent()
             }
-            .show()
+            .showClean()
     }
 
     private fun showFolderLongClickMenu(card: LibraryItem.FolderCard) {
@@ -2624,7 +2772,7 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, getString(R.string.folder_hidden_toast, card.displayName), Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton(getString(R.string.cancel), null)
-            .show()
+            .showClean()
     }
 
     private fun showHiddenFoldersDialog() {
@@ -2643,7 +2791,7 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, getString(R.string.folder_restored_toast), Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton(getString(R.string.cancel), null)
-            .show()
+            .showClean()
     }
 
     private fun showManageFoldersDialog() {
@@ -2667,7 +2815,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             .setNegativeButton(getString(R.string.cancel), null)
-            .show()
+            .showClean()
     }
 
     private fun toggleFolderViewMode() {
@@ -3016,25 +3164,23 @@ class MainActivity : AppCompatActivity() {
 
     private fun showLyricsMoreMenu() {
         val track = currentTrack ?: return
-        val items = arrayOf(
+        val items = listOf(
             "✏️ ${getString(R.string.edit_lyric_btn)}",
             "📂 ${getString(R.string.import_lrc_btn)}",
             "💾 ${getString(R.string.export_lrc_btn)}",
             "🎵 ${getString(R.string.tile_label)}"
         )
-        AlertDialog.Builder(this)
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> openLyricEditor(track)
-                    1 -> {
-                        lyricImportTargetTrack = track
-                        importLrcLauncher.launch(arrayOf("*/*"))
-                    }
-                    2 -> launchExportLrc(track)
-                    3 -> toggleDesktopLyric()
+        showActionSheet(track.title, items) { which ->
+            when (which) {
+                0 -> openLyricEditor(track)
+                1 -> {
+                    lyricImportTargetTrack = track
+                    importLrcLauncher.launch(arrayOf("*/*"))
                 }
+                2 -> launchExportLrc(track)
+                3 -> toggleDesktopLyric()
             }
-            .show()
+        }
     }
 
     private fun updatePlayPauseIcons(isPlaying: Boolean) {
@@ -3647,11 +3793,9 @@ class MainActivity : AppCompatActivity() {
     ) {
         val page = pageHolders[tabIndex] ?: return
         val t = theme()
-        page.subBackBtn.setColorFilter(t.textPrimary)
-        page.subBackTitle.setTextColor(t.textPrimary)
-
         val targetKey = currentScrollKeyForTab(tabIndex)
         page.switchToLayer(targetKey, dropKey = dropLayerKey)
+        page.applyThemeToAllLayers(t)
 
         when (tabIndex) {
             TAB_SONGS -> renderSongsTab(page, t)
@@ -4082,22 +4226,19 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             .setNegativeButton(getString(R.string.cancel), null)
-            .show()
+            .showClean()
     }
 
     private fun showCustomPlaylistMenu(card: LibraryItem.PlaylistCard) {
         val cp = store.getCustomPlaylists().firstOrNull { it.id == card.id } ?: return
-        AlertDialog.Builder(this)
-            .setTitle("${cp.icon} ${cp.name}")
-            .setItems(arrayOf(getString(R.string.rename_playlist), getString(R.string.delete_playlist))) { _, which ->
-                if (which == 0) {
-                    showCreateOrEditPlaylistDialog(cp)
-                } else {
-                    store.deleteCustomPlaylist(cp.id)
-                    renderTab(TAB_PLAYLISTS, preserveCurrentScroll = true)
-                }
+        showActionSheet("${cp.icon} ${cp.name}", listOf(getString(R.string.rename_playlist), getString(R.string.delete_playlist))) { which ->
+            if (which == 0) {
+                showCreateOrEditPlaylistDialog(cp)
+            } else {
+                store.deleteCustomPlaylist(cp.id)
+                renderTab(TAB_PLAYLISTS, preserveCurrentScroll = true)
             }
-            .show()
+        }
     }
 
     private fun showTrackQuickTagDialog(track: Track) {
@@ -4118,9 +4259,7 @@ class MainActivity : AppCompatActivity() {
         items.add("📂 ${getString(R.string.import_lrc_btn)}")
         items.add("💾 ${getString(R.string.export_lrc_btn)}")
 
-        AlertDialog.Builder(this)
-            .setTitle(track.title)
-            .setItems(items.toTypedArray()) { _, which ->
+        showActionSheet(track.title, items) { which ->
                 val baseOffset = 2
                 when {
                     which == 0 -> {
@@ -4156,13 +4295,12 @@ class MainActivity : AppCompatActivity() {
                     }
                     else -> launchExportLrc(track)
                 }
-            }
-            .show()
+        }
     }
 
     private fun showNowPlayingMoreMenu() {
         val track = currentTrack
-        val items = arrayOf(
+        val items = listOf(
             "➕ ${getString(R.string.add_to_playlist)}",
             "📋 ${getString(R.string.play_queue_title)}",
             "⏩ ${getString(R.string.speed_pitch_title)}",
@@ -4173,24 +4311,22 @@ class MainActivity : AppCompatActivity() {
             "🎨 ${getString(R.string.btn_theme)}",
             "⚙️ ${getString(R.string.settings_title)}"
         )
-        AlertDialog.Builder(this)
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> if (track != null) showTrackQuickTagDialog(track) else Toast.makeText(this, getString(R.string.play_first_hint), Toast.LENGTH_SHORT).show()
-                    1 -> showQueueDialog()
-                    2 -> showSpeedPitchDialog()
-                    3 -> if (track != null) openLyricEditor(track) else Toast.makeText(this, getString(R.string.play_first_hint), Toast.LENGTH_SHORT).show()
-                    4 -> if (track != null) {
-                        lyricImportTargetTrack = track
-                        importLrcLauncher.launch(arrayOf("*/*"))
-                    } else Toast.makeText(this, getString(R.string.play_first_hint), Toast.LENGTH_SHORT).show()
-                    5 -> if (track != null) launchExportLrc(track) else Toast.makeText(this, getString(R.string.play_first_hint), Toast.LENGTH_SHORT).show()
-                    6 -> showSleepTimerDialog()
-                    7 -> showThemeDialog()
-                    8 -> openSettingsPage()
-                }
+        showActionSheet(track?.title, items) { which ->
+            when (which) {
+                0 -> if (track != null) showTrackQuickTagDialog(track) else Toast.makeText(this, getString(R.string.play_first_hint), Toast.LENGTH_SHORT).show()
+                1 -> showQueueDialog()
+                2 -> showSpeedPitchDialog()
+                3 -> if (track != null) openLyricEditor(track) else Toast.makeText(this, getString(R.string.play_first_hint), Toast.LENGTH_SHORT).show()
+                4 -> if (track != null) {
+                    lyricImportTargetTrack = track
+                    importLrcLauncher.launch(arrayOf("*/*"))
+                } else Toast.makeText(this, getString(R.string.play_first_hint), Toast.LENGTH_SHORT).show()
+                5 -> if (track != null) launchExportLrc(track) else Toast.makeText(this, getString(R.string.play_first_hint), Toast.LENGTH_SHORT).show()
+                6 -> showSleepTimerDialog()
+                7 -> showThemeDialog()
+                8 -> openSettingsPage()
             }
-            .show()
+        }
     }
 
     private fun requestAddQuickSettingsTile() {
@@ -4279,18 +4415,15 @@ class MainActivity : AppCompatActivity() {
             .setTitle(getString(R.string.btn_eq))
             .setView(ScrollView(this).apply { addView(box) })
             .setPositiveButton(getString(R.string.ok), null)
-            .show()
+            .showClean()
     }
 
     private fun showSortDialog() {
         val modes = SortMode.values()
-        AlertDialog.Builder(this)
-            .setTitle(getString(R.string.btn_sort))
-            .setItems(modes.map { getString(it.labelResId) }.toTypedArray()) { _, which ->
-                currentSort = modes[which]
-                renderAllTabs(preserveScroll = false)
-            }
-            .show()
+        showActionSheet(getString(R.string.btn_sort), modes.map { getString(it.labelResId) }) { which ->
+            currentSort = modes[which]
+            renderAllTabs(preserveScroll = false)
+        }
     }
 
     private fun showSleepTimerDialog() {
@@ -4318,12 +4451,12 @@ class MainActivity : AppCompatActivity() {
                                 val m = input.text.toString().toIntOrNull() ?: 0
                                 if (m > 0) scheduleSleep(m)
                             }
-                            .show()
+                            .showClean()
                     }
                     else -> Toast.makeText(this, getString(R.string.timer_canceled), Toast.LENGTH_SHORT).show()
                 }
             }
-            .show()
+            .showClean()
     }
 
     private fun scheduleSleep(minutes: Int) {
@@ -4351,9 +4484,9 @@ class MainActivity : AppCompatActivity() {
                         store.sizeScaleMode = idx
                         recreate()
                     }
-                    .show()
+                    .showClean()
             }
-            .show()
+            .showClean()
     }
 
     private fun showBackupDialog() {
@@ -4363,7 +4496,7 @@ class MainActivity : AppCompatActivity() {
                 if (which == 0) exportBackupLauncher.launch("musictime_backup.json")
                 else importBackupLauncher.launch(arrayOf("application/json", "text/plain"))
             }
-            .show()
+            .showClean()
     }
 
     private fun showLanguageDialog() {
@@ -4379,7 +4512,7 @@ class MainActivity : AppCompatActivity() {
                 if (allTracks.isNotEmpty()) store.saveCachedTracks(allTracks)
                 AppCompatDelegate.setApplicationLocales(LocaleListCompat.forLanguageTags(tags[which]))
             }
-            .show()
+            .showClean()
     }
 
     private fun requestNeededPermissions() {

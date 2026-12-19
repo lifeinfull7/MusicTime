@@ -39,6 +39,8 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 @OptIn(UnstableApi::class)
 class MusicPlaybackService : Service() {
@@ -94,6 +96,11 @@ class MusicPlaybackService : Service() {
     private var lastObservedSysVolume: Int = -1
     private var audioManager: AudioManager? = null
     private var isForegroundStarted: Boolean = false
+    private val tailScanExecutor = Executors.newSingleThreadExecutor()
+    private val tailScanSeq = AtomicLong(0L)
+    @Volatile private var currentTrackTrimEndMs: Long = -1L
+    @Volatile private var tailScannedTrackId: String? = null
+    private var tailTrimTriggeredForTrack: Boolean = false
 
     // A-B Loop state
     var abStartMs: Long = -1L
@@ -149,22 +156,61 @@ class MusicPlaybackService : Service() {
         }
     }
 
-    // Fast 150ms A-B loop, tail-only silence skip, and volume poll fallback
+    // Fast 150ms A-B loop, glitch-free PCM tail-silence skip, and volume poll fallback
     private val abCheckRunnable = object : Runnable {
         override fun run() {
             if (::player.isInitialized && player.isPlaying) {
-                if (isAbActive && player.currentPosition >= abEndMs) {
-                    player.seekTo(abStartMs)
-                }
-                val dur = player.duration
                 val pos = player.currentPosition
-                val inTail = store.gaplessSkipSilenceEnabled && dur > 20_000L && dur != C.TIME_UNSET && pos >= dur - 12_000L && pos < dur
-                if (player.skipSilenceEnabled != inTail) {
-                    player.skipSilenceEnabled = inTail
+                if (isAbActive && pos >= abEndMs) {
+                    player.seekTo(abStartMs)
+                } else if (store.gaplessSkipSilenceEnabled && !isAbActive) {
+                    val trimEnd = currentTrackTrimEndMs
+                    if (trimEnd > 0L && pos < trimEnd - 1500L) {
+                        tailTrimTriggeredForTrack = false
+                    } else if (!tailTrimTriggeredForTrack && trimEnd > 0L && pos >= trimEnd) {
+                        tailTrimTriggeredForTrack = true
+                        if (player.repeatMode == Player.REPEAT_MODE_ONE) {
+                            player.seekTo(0L)
+                            tailTrimTriggeredForTrack = false
+                        } else if (mutableQueue.size > 1) {
+                            player.seekToNextMediaItem()
+                        }
+                    }
                 }
                 handleSystemVolumeChanged()
             }
             mainHandler.postDelayed(this, 150L)
+        }
+    }
+
+    private fun scheduleTailSilenceScan(track: Track, knownDurationMs: Long = 0L) {
+        currentTrackTrimEndMs = -1L
+        tailTrimTriggeredForTrack = false
+        if (!store.gaplessSkipSilenceEnabled) {
+            tailScannedTrackId = null
+            return
+        }
+        val dur = when {
+            knownDurationMs > 0L -> knownDurationMs
+            track.durationMs > 0L -> track.durationMs
+            else -> 0L
+        }
+        if (dur < 20_000L) {
+            tailScannedTrackId = null
+            return
+        }
+        tailScannedTrackId = track.id
+        val token = tailScanSeq.incrementAndGet()
+        tailScanExecutor.execute {
+            val trimmed = TailSilenceDetector.detectTrimEndMs(
+                context = this,
+                uri = track.uri,
+                durationMs = dur,
+                isCancelled = { tailScanSeq.get() != token }
+            )
+            if (tailScanSeq.get() == token && currentTrack?.id == track.id) {
+                currentTrackTrimEndMs = trimmed
+            }
         }
     }
 
@@ -223,6 +269,7 @@ class MusicPlaybackService : Service() {
                 }
 
                 override fun onSeekTo(pos: Long) {
+                    tailTrimTriggeredForTrack = false
                     player.seekTo(pos)
                     updatePlaybackState()
                 }
@@ -265,6 +312,11 @@ class MusicPlaybackService : Service() {
 
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     if (playbackState == Player.STATE_READY) {
+                        val tr = currentTrack
+                        val dur = player.duration
+                        if (tr != null && dur > 20_000L && dur != C.TIME_UNSET && tailScannedTrackId != tr.id && store.gaplessSkipSilenceEnabled) {
+                            scheduleTailSilenceScan(tr, dur)
+                        }
                         updateMediaMetadata()
                         updatePlaybackState()
                         refreshNotification()
@@ -355,8 +407,18 @@ class MusicPlaybackService : Service() {
 
     fun setGaplessSkipSilence(enabled: Boolean) {
         store.gaplessSkipSilenceEnabled = enabled
-        if (!enabled && ::player.isInitialized && player.skipSilenceEnabled) {
+        if (::player.isInitialized && player.skipSilenceEnabled) {
             player.skipSilenceEnabled = false
+        }
+        if (enabled) {
+            currentTrack?.let { tr ->
+                val dur = if (::player.isInitialized && player.duration > 0L && player.duration != C.TIME_UNSET) player.duration else tr.durationMs
+                scheduleTailSilenceScan(tr, dur)
+            }
+        } else {
+            tailScanSeq.incrementAndGet()
+            currentTrackTrimEndMs = -1L
+            tailScannedTrackId = null
         }
     }
 
@@ -652,6 +714,7 @@ class MusicPlaybackService : Service() {
     private fun handleNewTrack(track: Track) {
         if (::player.isInitialized && player.skipSilenceEnabled) player.skipSilenceEnabled = false
         currentTrack = track
+        scheduleTailSilenceScan(track)
         store.lastTrackId = track.id
         store.incrementPlayCount(track.id)
         val theme = MusicThemes.PRESETS.getOrElse(store.themeIndex) { MusicThemes.PRESETS.first() }
@@ -910,6 +973,8 @@ class MusicPlaybackService : Service() {
             mediaSession.isActive = false
             mediaSession.release()
         }
+        tailScanSeq.incrementAndGet()
+        runCatching { tailScanExecutor.shutdownNow() }
         runCatching { player.release() }
         super.onDestroy()
     }

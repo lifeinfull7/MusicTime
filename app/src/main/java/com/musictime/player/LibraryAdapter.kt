@@ -157,6 +157,19 @@ class LibraryAdapter(
             return
         }
         val oldList = items
+        if (oldList.size == newItems.size) {
+            var allSame = true
+            for (i in oldList.indices) {
+                if (itemStableKey(oldList[i]) != itemStableKey(newItems[i]) || !itemContentEquals(oldList[i], newItems[i])) {
+                    allSame = false
+                    break
+                }
+            }
+            if (allSame) {
+                items = newItems
+                return
+            }
+        }
         val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
             override fun getOldListSize(): Int = oldList.size
             override fun getNewListSize(): Int = newItems.size
