@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.Icon
 import android.net.Uri
@@ -53,7 +54,6 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.content.ContextCompat
 import androidx.core.os.LocaleListCompat
-import androidx.core.view.WindowCompat
 import androidx.documentfile.provider.DocumentFile
 import androidx.media3.common.C
 import androidx.recyclerview.widget.GridLayoutManager
@@ -88,9 +88,9 @@ class MainActivity : AppCompatActivity() {
     private var autoPlayTriggered = false
 
     private val bgExecutor = Executors.newSingleThreadExecutor()
-    private val startupExecutor = Executors.newSingleThreadExecutor()
     private val allTracks = mutableListOf<Track>()
     private var isScanning = false
+    private var isHydratingCache = false
 
     private var currentTrack: Track? = null
     private var currentLyrics: List<LyricLine> = emptyList()
@@ -436,9 +436,19 @@ class MainActivity : AppCompatActivity() {
         }
         override fun onBindViewHolder(holder: PageVH, position: Int) {
             val page = pageHolders[position]
-            if (page == null || !page.activeLayer().hasRendered) {
-                renderTab(position)
+            val layer = page?.activeLayer()
+            val t = theme()
+            if (layer != null &&
+                layer.hasRendered &&
+                !isHydratingCache &&
+                layer.renderedTrackCount == allTracks.size &&
+                layer.renderedThemeId == t.id &&
+                layer.renderedScaleMode == store.sizeScaleMode &&
+                layer.renderedSelectionMode == isSelectionMode
+            ) {
+                return
             }
+            renderTab(position)
         }
         inner class PageVH(view: View) : RecyclerView.ViewHolder(view)
     }
@@ -636,10 +646,11 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = LocalStore(this)
+        isHydratingCache = true
+        isScanning = true
 
         buildRootUi()
         applyTheme(renderTabs = false)
-        requestNeededPermissions()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -663,47 +674,14 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
+        // Kick off background cache read & pinyin warm-up immediately (zero main-thread blocking)
+        hydrateCacheAsync()
         installCrashRecorder()
 
-        // Hydrate cached tracks & warm Pinyin/ICU tables off the main thread so Frame 1 draws immediately!
-        isScanning = true
-        startupExecutor.execute {
-            val cached = filterVisibleTracks(store.loadCachedTracks())
-            if (cached.isNotEmpty()) {
-                val isTree = store.folderViewMode == 0
-                val seenFast = HashSet<String>()
-                for (tr in cached) {
-                    val fp = tr.folderPath.ifBlank { tr.folderName }.trim('/')
-                    val seg = if (isTree) fp.substringBefore('/') else fp.substringAfterLast('/')
-                    if (seenFast.add(seg)) {
-                        PinyinIndexer.initialLetter(seg)
-                        PinyinIndexer.sortKey(seg)
-                    }
-                }
-                runOnUiThread {
-                    if (!isFinishing && !isDestroyed && allTracks.isEmpty()) {
-                        allTracks.addAll(cached)
-                        renderTab(currentTabIndex)
-                        tryAutoPlayOnLaunch()
-                    }
-                }
-                PinyinIndexer.warmUpTracks(cached)
-                runOnUiThread {
-                    if (!isFinishing && !isDestroyed) {
-                        for (i in tabKeys.indices) {
-                            val layer = pageHolders[i]?.activeLayer()
-                            if (i != currentTabIndex && (layer == null || !layer.hasRendered || layer.renderedTrackCount != allTracks.size)) {
-                                renderTab(i)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Start playback service & background MediaStore scan right after Frame 1 is scheduled
-        window.decorView.post {
+        // Defer service startup, permissions, and full MediaStore/SAF scan until right after first frame renders
+        rootFrame.post {
             if (isFinishing || isDestroyed) return@post
+            requestNeededPermissions()
             val svcIntent = Intent(this, MusicPlaybackService::class.java)
             runCatching { startService(svcIntent) }
             runCatching { bindService(svcIntent, serviceConnection, BIND_AUTO_CREATE) }
@@ -713,28 +691,41 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun installCrashRecorder() {
-        val crashFile = File(filesDir, "last_crash.txt")
-        if (crashFile.exists()) {
-            val trace = runCatching { crashFile.readText(Charsets.UTF_8) }.getOrDefault("")
-            runCatching { crashFile.delete() }
-            if (trace.isNotBlank()) {
-                handler.postDelayed({
-                    runCatching {
-                        AlertDialog.Builder(this)
-                            .setTitle(getString(R.string.crash_dialog_title))
-                            .setMessage(trace.take(1500))
-                            .setPositiveButton(getString(R.string.copy_log)) { _, _ ->
-                                val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
-                                cm?.setPrimaryClip(ClipData.newPlainText("MusicTimeCrash", trace))
-                                Toast.makeText(this, getString(R.string.copied_toast), Toast.LENGTH_SHORT).show()
-                            }
-                            .setNegativeButton(getString(R.string.ok), null)
-                            .show()
-                    }
-                }, 600L)
+    private fun hydrateCacheAsync() {
+        bgExecutor.execute {
+            val cached = filterVisibleTracks(store.loadCachedTracks())
+            if (cached.isNotEmpty()) {
+                PinyinIndexer.warmUp(cached)
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                isHydratingCache = false
+                if (cached.isNotEmpty() && allTracks.isEmpty()) {
+                    allTracks.addAll(cached)
+                    renderActiveThenDeferredTabs(preserveScroll = true)
+                    tryAutoPlayOnLaunch()
+                } else {
+                    renderTab(currentTabIndex, preserveCurrentScroll = true)
+                }
             }
         }
+    }
+
+    private fun renderActiveThenDeferredTabs(preserveScroll: Boolean = true) {
+        val active = currentTabIndex
+        renderTab(active, preserveCurrentScroll = preserveScroll)
+        handler.post {
+            if (isFinishing || isDestroyed) return@post
+            for (i in tabKeys.indices) {
+                if (i != active) {
+                    renderTab(i, preserveCurrentScroll = preserveScroll)
+                }
+            }
+        }
+    }
+
+    private fun installCrashRecorder() {
+        val crashFile = File(filesDir, "last_crash.txt")
         val prev = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, ex ->
             runCatching {
@@ -742,6 +733,29 @@ class MainActivity : AppCompatActivity() {
                 crashFile.writeText(txt, Charsets.UTF_8)
             }
             prev?.uncaughtException(thread, ex)
+        }
+        bgExecutor.execute {
+            if (crashFile.exists()) {
+                val trace = runCatching { crashFile.readText(Charsets.UTF_8) }.getOrDefault("")
+                runCatching { crashFile.delete() }
+                if (trace.isNotBlank()) {
+                    handler.postDelayed({
+                        if (isFinishing || isDestroyed) return@postDelayed
+                        runCatching {
+                            AlertDialog.Builder(this)
+                                .setTitle(getString(R.string.crash_dialog_title))
+                                .setMessage(trace.take(1500))
+                                .setPositiveButton(getString(R.string.copy_log)) { _, _ ->
+                                    val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("MusicTimeCrash", trace))
+                                    Toast.makeText(this, getString(R.string.copied_toast), Toast.LENGTH_SHORT).show()
+                                }
+                                .setNegativeButton(getString(R.string.ok), null)
+                                .show()
+                        }
+                    }, 600L)
+                }
+            }
         }
     }
 
@@ -953,10 +967,6 @@ class MainActivity : AppCompatActivity() {
                 }
                 override fun onPageSelected(position: Int) {
                     currentTabIndex = position
-                    val selLayer = pageHolders[position]?.activeLayer()
-                    if (selLayer == null || !selLayer.hasRendered || selLayer.renderedTrackCount != allTracks.size) {
-                        renderTab(position)
-                    }
                     updateTabPillsVisual()
                     scrollTabIntoView(position)
                     updateBatchBarVisibility()
@@ -3235,13 +3245,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun applyTheme(renderTabs: Boolean = true) {
         val t = theme()
-        runCatching {
-            window.statusBarColor = t.pageBg
-            window.navigationBarColor = t.pageBg
-            val ctrl = WindowCompat.getInsetsController(window, window.decorView)
-            ctrl.isAppearanceLightStatusBars = !t.isDark
-            ctrl.isAppearanceLightNavigationBars = !t.isDark
-        }
+        window.setBackgroundDrawable(ColorDrawable(t.pageBg))
         libraryScreen.setBackgroundColor(t.pageBg)
 
         val cardBg = if (t.isDark) 0xFF23252C.toInt() else 0xFFFFFFFF.toInt()
@@ -3270,7 +3274,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         buildTabPills()
-        if (renderTabs) renderAllTabs(preserveScroll = true)
+        if (renderTabs) {
+            renderAllTabs(preserveScroll = true)
+        }
         if (searchQuery.isNotEmpty()) updateSearchOverlay()
         if (isSettingsOpen) renderSettingsContent()
         updateBatchBarVisibility()
@@ -3492,9 +3498,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun reloadLibraryAsync(notifyOnDone: Boolean = false) {
         isScanning = true
-        if (allTracks.isEmpty() && pageHolders[currentTabIndex]?.activeLayer()?.hasRendered != true) {
-            renderTab(currentTabIndex)
-        }
+        if (allTracks.isEmpty() && !isHydratingCache) renderTab(currentTabIndex, preserveCurrentScroll = true)
         bgExecutor.execute {
             val loaded = mutableListOf<Track>()
             val seenUris = mutableSetOf<String>()
@@ -3606,13 +3610,17 @@ class MainActivity : AppCompatActivity() {
                 store.saveCachedTracks(loaded)
             }
             val finalVisible = filterVisibleTracks(if (loaded.isNotEmpty() || !hasAnySource) loaded else cachedPrevious)
-            PinyinIndexer.warmUpTracks(finalVisible)
+            if (finalVisible.isNotEmpty()) {
+                PinyinIndexer.warmUp(finalVisible)
+            }
 
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                isHydratingCache = false
                 isScanning = false
                 allTracks.clear()
                 allTracks.addAll(finalVisible)
-                renderAllTabs(preserveScroll = true)
+                renderActiveThenDeferredTabs(preserveScroll = true)
                 if (searchQuery.isNotEmpty()) updateSearchOverlay()
                 tryAutoPlayOnLaunch()
                 if (notifyOnDone) {
@@ -3911,7 +3919,7 @@ class MainActivity : AppCompatActivity() {
         page.renderedQueue = sorted
         val items = mutableListOf<LibraryItem>(LibraryItem.Header("${getString(R.string.tab_songs)} (${sorted.size})"))
         if (sorted.isEmpty()) {
-            items.add(LibraryItem.EmptyHint(getString(if (isScanning) R.string.scanning_folder else R.string.empty_library)))
+            if (!isHydratingCache) items.add(LibraryItem.EmptyHint(getString(if (isScanning) R.string.scanning_folder else R.string.empty_library)))
         } else {
             val useAlphaSections = currentSort == SortMode.AZ || currentSort == SortMode.TITLE || currentSort == SortMode.ARTIST
             if (useAlphaSections) {
@@ -4066,7 +4074,7 @@ class MainActivity : AppCompatActivity() {
                 )
             )
             if (allTracks.isEmpty()) {
-                items.add(LibraryItem.EmptyHint(getString(if (isScanning) R.string.scanning_folder else R.string.empty_library)))
+                if (!isHydratingCache) items.add(LibraryItem.EmptyHint(getString(if (isScanning) R.string.scanning_folder else R.string.empty_library)))
             } else {
                 val grouped = allTracks.groupBy { it.folderPath.ifBlank { it.folderName } }.entries.sortedWith(
                     compareBy<Map.Entry<String, List<Track>>> { PinyinIndexer.letterOrder(PinyinIndexer.initialLetter(it.key.substringAfterLast('/'))) }
@@ -4126,7 +4134,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (allTracks.isEmpty()) {
-            items.add(LibraryItem.EmptyHint(getString(if (isScanning) R.string.scanning_folder else R.string.empty_library)))
+            if (!isHydratingCache) items.add(LibraryItem.EmptyHint(getString(if (isScanning) R.string.scanning_folder else R.string.empty_library)))
             page.adapter.submit(items, t, store.sizeScaleMode)
             return
         }

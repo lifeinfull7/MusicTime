@@ -504,27 +504,39 @@ class LocalStore(context: Context) {
 
     fun getImportedFolders(): List<String> = loadStringList("imported_folders")
 
-    // --- Hidden Blacklist Folders ---
-    fun getHiddenFolders(): Set<String> = loadStringList("hidden_folders").toSet()
+    // --- Hidden Blacklist Folders (in-memory cached to avoid per-track JSON parsing) ---
+    @Volatile
+    private var hiddenFoldersCache: Set<String>? = null
+
+    fun getHiddenFolders(): Set<String> {
+        hiddenFoldersCache?.let { return it }
+        val loaded = loadStringList("hidden_folders").toSet()
+        hiddenFoldersCache = loaded
+        return loaded
+    }
 
     fun hideFolder(folderPath: String) {
         val clean = folderPath.trim('/')
         if (clean.isEmpty()) return
         val list = getHiddenFolders().toMutableSet()
         list.add(clean)
+        hiddenFoldersCache = list.toSet()
         saveStringList("hidden_folders", list.toList())
     }
 
     fun unhideFolder(folderPath: String) {
         val clean = folderPath.trim('/')
         val list = getHiddenFolders().filterNot { it == clean }
+        hiddenFoldersCache = list.toSet()
         saveStringList("hidden_folders", list)
     }
 
     fun isFolderHidden(folderPath: String): Boolean {
         val fp = folderPath.trim('/')
         if (fp.isEmpty()) return false
-        for (h in getHiddenFolders()) {
+        val hidden = getHiddenFolders()
+        if (hidden.isEmpty()) return false
+        for (h in hidden) {
             if (fp.equals(h, true) || fp.startsWith("$h/", true)) return true
         }
         return false
@@ -729,6 +741,7 @@ class LocalStore(context: Context) {
             ed.putString("recent_ids", arr.toString())
         }
         ed.commit()
+        hiddenFoldersCache = null
         flushStatsNow()
     }
 
