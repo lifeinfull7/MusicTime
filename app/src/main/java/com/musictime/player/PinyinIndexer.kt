@@ -81,35 +81,79 @@ object PinyinIndexer {
         return mapped
     }
 
+    private fun isAsciiOnly(s: String): Boolean {
+        for (i in 0 until s.length) {
+            if (s[i].code > 0x7F) return false
+        }
+        return true
+    }
+
     fun sortKey(raw: String): String {
         sortKeyCache[raw]?.let { return it }
         val cleaned = stripLeadingDecorators(raw)
         if (cleaned.isEmpty()) return ""
-        val prefix = if (cleaned.length > 24) cleaned.substring(0, 24) else cleaned
-        val t = transliterator
-        val converted = if (t != null) {
-            runCatching { t.transliterate(prefix) }.getOrDefault(prefix)
+        val prefix = if (cleaned.length > 12) cleaned.substring(0, 12) else cleaned
+        val result = if (isAsciiOnly(prefix)) {
+            val sb = StringBuilder(prefix.length)
+            for (ch in prefix) {
+                if (!ch.isWhitespace()) sb.append(ch.lowercaseChar())
+            }
+            if (sb.isNotEmpty()) sb.toString() else cleaned.lowercase(Locale.ROOT)
         } else {
-            prefix
-        }
-        val normalized = runCatching {
-            Normalizer.normalize(converted, Normalizer.Form.NFKD)
-        }.getOrDefault(converted)
-        val sb = StringBuilder(normalized.length)
-        for (ch in normalized) {
-            val type = Character.getType(ch)
-            if (type == Character.NON_SPACING_MARK.toInt() || type == Character.COMBINING_SPACING_MARK.toInt()) {
-                continue
+            val t = transliterator
+            val converted = if (t != null) {
+                runCatching { t.transliterate(prefix) }.getOrDefault(prefix)
+            } else {
+                prefix
             }
-            if (!ch.isWhitespace()) {
-                sb.append(ch.lowercaseChar())
+            val normalized = runCatching {
+                Normalizer.normalize(converted, Normalizer.Form.NFKD)
+            }.getOrDefault(converted)
+            val sb = StringBuilder(normalized.length)
+            for (ch in normalized) {
+                val type = Character.getType(ch)
+                if (type == Character.NON_SPACING_MARK.toInt() || type == Character.COMBINING_SPACING_MARK.toInt()) {
+                    continue
+                }
+                if (!ch.isWhitespace()) {
+                    sb.append(ch.lowercaseChar())
+                }
             }
+            if (sb.isNotEmpty()) sb.toString() else cleaned.lowercase(Locale.ROOT)
         }
-        val result = if (sb.isNotEmpty()) sb.toString() else cleaned.lowercase(Locale.ROOT)
-        if (sortKeyCache.size < 4096) {
+        if (sortKeyCache.size < 8192) {
             sortKeyCache[raw] = result
         }
         return result
+    }
+
+    fun warmUpTracks(tracks: List<Track>) {
+        val seenArtists = HashSet<String>()
+        val seenAlbums = HashSet<String>()
+        val seenFolders = HashSet<String>()
+        for (tr in tracks) {
+            initialLetter(tr.title)
+            sortKey(tr.title)
+            if (seenArtists.add(tr.artist)) {
+                initialLetter(tr.artist)
+                sortKey(tr.artist)
+            }
+            if (seenAlbums.add(tr.album)) {
+                initialLetter(tr.album)
+                sortKey(tr.album)
+            }
+            val fp = tr.folderPath.ifBlank { tr.folderName }.trim('/')
+            val leaf = fp.substringAfterLast('/')
+            if (seenFolders.add(leaf)) {
+                initialLetter(leaf)
+                sortKey(leaf)
+            }
+            val rootSeg = fp.substringBefore('/')
+            if (seenFolders.add(rootSeg)) {
+                initialLetter(rootSeg)
+                sortKey(rootSeg)
+            }
+        }
     }
 
     private fun resolveChar(ch: Char): String {

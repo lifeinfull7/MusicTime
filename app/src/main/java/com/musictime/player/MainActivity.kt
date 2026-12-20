@@ -53,6 +53,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.content.ContextCompat
 import androidx.core.os.LocaleListCompat
+import androidx.core.view.WindowCompat
 import androidx.documentfile.provider.DocumentFile
 import androidx.media3.common.C
 import androidx.recyclerview.widget.GridLayoutManager
@@ -87,6 +88,7 @@ class MainActivity : AppCompatActivity() {
     private var autoPlayTriggered = false
 
     private val bgExecutor = Executors.newSingleThreadExecutor()
+    private val startupExecutor = Executors.newSingleThreadExecutor()
     private val allTracks = mutableListOf<Track>()
     private var isScanning = false
 
@@ -433,7 +435,10 @@ class MainActivity : AppCompatActivity() {
             return PageVH(holder.root)
         }
         override fun onBindViewHolder(holder: PageVH, position: Int) {
-            renderTab(position)
+            val page = pageHolders[position]
+            if (page == null || !page.activeLayer().hasRendered) {
+                renderTab(position)
+            }
         }
         inner class PageVH(view: View) : RecyclerView.ViewHolder(view)
     }
@@ -632,14 +637,8 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         store = LocalStore(this)
 
-        // Immediately hydrate from persistent local cache so app launch / language switch NEVER flashes empty!
-        val cached = filterVisibleTracks(store.loadCachedTracks())
-        if (cached.isNotEmpty()) {
-            allTracks.addAll(cached)
-        }
-
         buildRootUi()
-        applyTheme()
+        applyTheme(renderTabs = false)
         requestNeededPermissions()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -665,13 +664,53 @@ class MainActivity : AppCompatActivity() {
         })
 
         installCrashRecorder()
-        val svcIntent = Intent(this, MusicPlaybackService::class.java)
-        runCatching { startService(svcIntent) }
-        runCatching { bindService(svcIntent, serviceConnection, BIND_AUTO_CREATE) }
 
-        reloadLibraryAsync()
-        handler.post(fastSyncRunnable)
-        handler.post(statsTickRunnable)
+        // Hydrate cached tracks & warm Pinyin/ICU tables off the main thread so Frame 1 draws immediately!
+        isScanning = true
+        startupExecutor.execute {
+            val cached = filterVisibleTracks(store.loadCachedTracks())
+            if (cached.isNotEmpty()) {
+                val isTree = store.folderViewMode == 0
+                val seenFast = HashSet<String>()
+                for (tr in cached) {
+                    val fp = tr.folderPath.ifBlank { tr.folderName }.trim('/')
+                    val seg = if (isTree) fp.substringBefore('/') else fp.substringAfterLast('/')
+                    if (seenFast.add(seg)) {
+                        PinyinIndexer.initialLetter(seg)
+                        PinyinIndexer.sortKey(seg)
+                    }
+                }
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed && allTracks.isEmpty()) {
+                        allTracks.addAll(cached)
+                        renderTab(currentTabIndex)
+                        tryAutoPlayOnLaunch()
+                    }
+                }
+                PinyinIndexer.warmUpTracks(cached)
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        for (i in tabKeys.indices) {
+                            val layer = pageHolders[i]?.activeLayer()
+                            if (i != currentTabIndex && (layer == null || !layer.hasRendered || layer.renderedTrackCount != allTracks.size)) {
+                                renderTab(i)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Start playback service & background MediaStore scan right after Frame 1 is scheduled
+        window.decorView.post {
+            if (isFinishing || isDestroyed) return@post
+            val svcIntent = Intent(this, MusicPlaybackService::class.java)
+            runCatching { startService(svcIntent) }
+            runCatching { bindService(svcIntent, serviceConnection, BIND_AUTO_CREATE) }
+            reloadLibraryAsync()
+            handler.post(fastSyncRunnable)
+            handler.post(statsTickRunnable)
+        }
     }
 
     private fun installCrashRecorder() {
@@ -902,7 +941,7 @@ class MainActivity : AppCompatActivity() {
 
         viewPager = ViewPager2(this).apply {
             orientation = ViewPager2.ORIENTATION_HORIZONTAL
-            offscreenPageLimit = 4
+            offscreenPageLimit = 1
             adapter = TabPagerAdapter()
             setCurrentItem(currentTabIndex, false)
             registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
@@ -914,6 +953,10 @@ class MainActivity : AppCompatActivity() {
                 }
                 override fun onPageSelected(position: Int) {
                     currentTabIndex = position
+                    val selLayer = pageHolders[position]?.activeLayer()
+                    if (selLayer == null || !selLayer.hasRendered || selLayer.renderedTrackCount != allTracks.size) {
+                        renderTab(position)
+                    }
                     updateTabPillsVisual()
                     scrollTabIntoView(position)
                     updateBatchBarVisibility()
@@ -3190,8 +3233,15 @@ class MainActivity : AppCompatActivity() {
         npModeBtn.setColorFilter(activePlayerTextPrimary())
     }
 
-    private fun applyTheme() {
+    private fun applyTheme(renderTabs: Boolean = true) {
         val t = theme()
+        runCatching {
+            window.statusBarColor = t.pageBg
+            window.navigationBarColor = t.pageBg
+            val ctrl = WindowCompat.getInsetsController(window, window.decorView)
+            ctrl.isAppearanceLightStatusBars = !t.isDark
+            ctrl.isAppearanceLightNavigationBars = !t.isDark
+        }
         libraryScreen.setBackgroundColor(t.pageBg)
 
         val cardBg = if (t.isDark) 0xFF23252C.toInt() else 0xFFFFFFFF.toInt()
@@ -3220,7 +3270,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         buildTabPills()
-        renderAllTabs(preserveScroll = true)
+        if (renderTabs) renderAllTabs(preserveScroll = true)
         if (searchQuery.isNotEmpty()) updateSearchOverlay()
         if (isSettingsOpen) renderSettingsContent()
         updateBatchBarVisibility()
@@ -3442,7 +3492,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun reloadLibraryAsync(notifyOnDone: Boolean = false) {
         isScanning = true
-        if (allTracks.isEmpty()) renderAllTabs(preserveScroll = true)
+        if (allTracks.isEmpty() && pageHolders[currentTabIndex]?.activeLayer()?.hasRendered != true) {
+            renderTab(currentTabIndex)
+        }
         bgExecutor.execute {
             val loaded = mutableListOf<Track>()
             val seenUris = mutableSetOf<String>()
@@ -3554,6 +3606,7 @@ class MainActivity : AppCompatActivity() {
                 store.saveCachedTracks(loaded)
             }
             val finalVisible = filterVisibleTracks(if (loaded.isNotEmpty() || !hasAnySource) loaded else cachedPrevious)
+            PinyinIndexer.warmUpTracks(finalVisible)
 
             runOnUiThread {
                 isScanning = false
