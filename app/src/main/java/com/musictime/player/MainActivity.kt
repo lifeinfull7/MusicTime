@@ -78,6 +78,7 @@ class MainActivity : AppCompatActivity() {
         const val SMART_RECENT = "__SMART_RECENT__"
         const val SMART_MOST = "__SMART_MOST__"
         const val SMART_LYRIC = "__SMART_LYRIC__"
+        const val EXTRA_LAUNCH_FROM_TILE = "com.musictime.player.LAUNCH_FROM_TILE"
     }
 
     private val tabKeys = listOf("SONGS", "PLAYLISTS", "FOLDERS", "ARTISTS", "ALBUMS")
@@ -86,6 +87,7 @@ class MainActivity : AppCompatActivity() {
     private var musicService: MusicPlaybackService? = null
     private var serviceBound = false
     private var autoPlayTriggered = false
+    private val exitAppCallback: () -> Unit = { runOnUiThread { exitBackgroundNow() } }
 
     private val bgExecutor = Executors.newSingleThreadExecutor()
     private val allTracks = mutableListOf<Track>()
@@ -646,6 +648,11 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = LocalStore(this)
+        MusicPlaybackService.onExitAppListener = exitAppCallback
+        val launchedFromTile = intent?.getBooleanExtra(EXTRA_LAUNCH_FROM_TILE, false) == true
+        if (savedInstanceState != null && !launchedFromTile) {
+            autoPlayTriggered = true
+        }
         isHydratingCache = true
         isScanning = true
 
@@ -759,6 +766,42 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_LAUNCH_FROM_TILE, false)) {
+            handleTileLaunchAutoPlay()
+        }
+    }
+
+    private fun handleTileLaunchAutoPlay() {
+        if (!store.autoPlayOnLaunch) return
+        autoPlayTriggered = false
+        val svc = musicService
+        if (svc == null) {
+            val svcIntent = Intent(this, MusicPlaybackService::class.java)
+            runCatching { startService(svcIntent) }
+            runCatching { bindService(svcIntent, serviceConnection, BIND_AUTO_CREATE) }
+        } else {
+            tryAutoPlayOnLaunch()
+        }
+    }
+
+    private fun exitBackgroundNow() {
+        store.flushStatsNow()
+        handler.removeCallbacks(fastSyncRunnable)
+        handler.removeCallbacks(statsTickRunnable)
+        sleepRunnable?.let { handler.removeCallbacks(it) }
+        if (serviceBound) {
+            runCatching { unbindService(serviceConnection) }
+            serviceBound = false
+        }
+        musicService = null
+        if (!isFinishing && !isDestroyed) {
+            finishAndRemoveTask()
+        }
+    }
+
     override fun onPause() {
         super.onPause()
         store.flushStatsNow()
@@ -777,8 +820,16 @@ class MainActivity : AppCompatActivity() {
     private fun tryAutoPlayOnLaunch() {
         if (autoPlayTriggered || !store.autoPlayOnLaunch) return
         val svc = musicService ?: return
-        if (svc.player.isPlaying || svc.currentTrack != null) {
+        if (svc.player.isPlaying) {
             autoPlayTriggered = true
+            return
+        }
+        val existingTrack = svc.currentTrack
+        if (existingTrack != null) {
+            autoPlayTriggered = true
+            svc.playWithOptionalFade()
+            syncCurrentTrackUi(existingTrack)
+            updatePlayPauseIcons(true)
             return
         }
         if (allTracks.isEmpty()) return
@@ -4715,6 +4766,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        if (MusicPlaybackService.onExitAppListener === exitAppCallback) {
+            MusicPlaybackService.onExitAppListener = null
+        }
         store.flushStatsNow()
         handler.removeCallbacks(fastSyncRunnable)
         handler.removeCallbacks(statsTickRunnable)

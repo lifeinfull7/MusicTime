@@ -65,6 +65,28 @@ class MusicPlaybackService : Service() {
         const val ACTION_JOY = "com.musictime.player.JOY"
         const val ACTION_LYRIC = "com.musictime.player.LYRIC"
         const val ACTION_STOP = "com.musictime.player.STOP"
+
+        @Volatile
+        var isPlayingNow: Boolean = false
+
+        @Volatile
+        var activeInstance: MusicPlaybackService? = null
+
+        @Volatile
+        var onExitAppListener: (() -> Unit)? = null
+
+        fun stopAndExitFromTile(context: android.content.Context) {
+            isPlayingNow = false
+            val svc = activeInstance
+            if (svc != null) {
+                svc.stopPlaybackAndClose(exitApp = true)
+            } else {
+                runCatching { context.stopService(Intent(context, MusicPlaybackService::class.java)) }
+                runCatching { context.stopService(Intent(context, LyricOverlayService::class.java)) }
+                onExitAppListener?.invoke()
+            }
+            MusicTileService.requestSync(context)
+        }
     }
 
     inner class LocalBinder : Binder() {
@@ -103,6 +125,7 @@ class MusicPlaybackService : Service() {
     private var lastObservedSysVolume: Int = -1
     private var audioManager: AudioManager? = null
     private var isForegroundStarted: Boolean = false
+    @Volatile private var isStoppingForExit: Boolean = false
 
     // A-B Loop state
     var abStartMs: Long = -1L
@@ -194,6 +217,9 @@ class MusicPlaybackService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
+        isStoppingForExit = false
+        isPlayingNow = false
         store = LocalStore(this)
         currentVolumePercent = store.volumePercent
         allowMixPlayback = store.allowMixPlayback
@@ -305,14 +331,19 @@ class MusicPlaybackService : Service() {
                 }
 
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    isPlayingNow = isPlaying
                     updatePlaybackState()
                     if (isPlaying) {
+                        isStoppingForExit = false
                         ensureForegroundSafe()
                     } else {
                         store.flushStatsNow()
                     }
-                    refreshNotification()
+                    if (!isStoppingForExit) {
+                        refreshNotification()
+                    }
                     updateWidget()
+                    MusicTileService.requestSync(this@MusicPlaybackService)
                     onPlayStateChangedListener?.invoke(isPlaying)
                     mainHandler.removeCallbacks(progressPushRunnable)
                     if (isPlaying) {
@@ -660,7 +691,12 @@ class MusicPlaybackService : Service() {
     }
 
     fun playWithOptionalFade() {
+        isStoppingForExit = false
         cancelFade()
+        runCatching { mediaSession.isActive = true }
+        if (player.playbackState == Player.STATE_IDLE && player.mediaItemCount > 0) {
+            player.prepare()
+        }
         ensureForegroundSafe()
         if (!store.fadeTransitionEnabled) {
             applyEffectiveVolume()
@@ -900,12 +936,21 @@ class MusicPlaybackService : Service() {
         }
     }
 
-    fun stopPlaybackAndClose() {
+    fun stopPlaybackAndClose(exitApp: Boolean = false) {
+        isStoppingForExit = true
+        isPlayingNow = false
         cancelFade()
+        mainHandler.removeCallbacks(progressPushRunnable)
         store.flushStatsNow()
         if (::player.isInitialized) {
             runCatching { player.pause() }
+            if (exitApp) {
+                runCatching { player.stop() }
+                currentTrack = null
+                mutableQueue.clear()
+            }
         }
+        runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
         if (LyricOverlayService.isShowing) {
             runCatching { stopService(Intent(this, LyricOverlayService::class.java)) }
         }
@@ -919,8 +964,12 @@ class MusicPlaybackService : Service() {
             nm.cancel(NOTIFY_ID)
         }
         updateWidget()
+        MusicTileService.requestSync(this)
         onPlayStateChangedListener?.invoke(false)
         onServiceStoppedListener?.invoke()
+        if (exitApp) {
+            onExitAppListener?.invoke()
+        }
         stopSelf()
     }
 
@@ -1098,6 +1147,9 @@ class MusicPlaybackService : Service() {
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onDestroy() {
+        isPlayingNow = false
+        if (activeInstance === this) activeInstance = null
+        MusicTileService.requestSync(this)
         tailScanToken.incrementAndGet()
         runCatching { tailExecutor.shutdownNow() }
         store.flushStatsNow()
