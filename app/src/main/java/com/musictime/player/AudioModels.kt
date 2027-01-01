@@ -199,6 +199,42 @@ class LocalStore(context: Context) {
         get() = prefs.getLong("last_track_pos_ms", 0L)
         set(v) = prefs.edit().putLong("last_track_pos_ms", v.coerceAtLeast(0L)).apply()
 
+    fun saveLastTrack(tr: Track) {
+        runCatching {
+            val o = JSONObject().apply {
+                put("id", tr.id)
+                put("t", tr.title)
+                put("a", tr.artist)
+                put("al", tr.album)
+                put("fn", tr.folderName)
+                put("u", tr.uriString)
+                put("d", tr.durationMs)
+                put("p", tr.filePath)
+                put("fp", tr.folderPath)
+            }
+            prefs.edit().putString("last_track_json", o.toString()).apply()
+        }
+    }
+
+    fun loadLastTrack(): Track? {
+        val raw = prefs.getString("last_track_json", null) ?: return null
+        return runCatching {
+            val o = JSONObject(raw)
+            val fn = o.optString("fn", "")
+            Track(
+                id = o.getString("id"),
+                title = o.optString("t", "Unknown"),
+                artist = o.optString("a", "Unknown"),
+                album = o.optString("al", "Unknown"),
+                folderName = fn,
+                uriString = o.getString("u"),
+                durationMs = o.optLong("d", 0L),
+                filePath = o.optString("p", ""),
+                folderPath = o.optString("fp", fn)
+            )
+        }.getOrNull()
+    }
+
     // 0 = 仅显示总路径文件夹(层级浏览), 1 = 显示歌曲名所在路径文件夹(平铺叶目录)
     var folderViewMode: Int
         get() = prefs.getInt("folder_view_mode", 0)

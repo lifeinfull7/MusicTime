@@ -40,13 +40,16 @@ import android.widget.Toast
 import androidx.annotation.OptIn
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import androidx.media.app.NotificationCompat as MediaNotificationCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 
 @OptIn(UnstableApi::class)
@@ -65,6 +68,7 @@ class MusicPlaybackService : Service() {
         const val ACTION_JOY = "com.musictime.player.JOY"
         const val ACTION_LYRIC = "com.musictime.player.LYRIC"
         const val ACTION_STOP = "com.musictime.player.STOP"
+        const val ACTION_TILE_TOGGLE = "com.musictime.player.TILE_TOGGLE"
 
         @Volatile
         var isPlayingNow: Boolean = false
@@ -86,6 +90,23 @@ class MusicPlaybackService : Service() {
                 onExitAppListener?.invoke()
             }
             MusicTileService.requestSync(context)
+        }
+
+        fun toggleFromTile(context: Context) {
+            val svc = activeInstance
+            if (svc != null && svc.isPlayerReady()) {
+                svc.handleToggleAction(instant = true)
+                return
+            }
+            val appCtx = context.applicationContext
+            val intent = Intent(appCtx, MusicPlaybackService::class.java).apply {
+                action = ACTION_TILE_TOGGLE
+            }
+            runCatching {
+                ContextCompat.startForegroundService(appCtx, intent)
+            }.onFailure {
+                runCatching { appCtx.startService(intent) }
+            }
         }
     }
 
@@ -142,6 +163,12 @@ class MusicPlaybackService : Service() {
     var onServiceStoppedListener: (() -> Unit)? = null
 
     private var fadeRunnable: Runnable? = null
+
+    private val queueLoaderExecutor = Executors.newSingleThreadExecutor()
+    private val queueGeneration = AtomicInteger(0)
+    private var tailScanDelayRunnable: Runnable? = null
+
+    fun isPlayerReady(): Boolean = ::player.isInitialized
 
     // Pure noise-free tail-silence detector (background MediaExtractor/MediaCodec, zero DSP on playback!)
     private val tailExecutor = Executors.newSingleThreadExecutor()
@@ -296,7 +323,12 @@ class MusicPlaybackService : Service() {
             isActive = true
         }
 
+        val fastLoadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(2_000, 15_000, 100, 200)
+            .build()
+
         player = ExoPlayer.Builder(this)
+            .setLoadControl(fastLoadControl)
             .setAudioAttributes(buildAudioAttributes(useAntiDuckChannel), !allowMixPlayback)
             .setHandleAudioBecomingNoisy(false)
             .build()
@@ -321,17 +353,32 @@ class MusicPlaybackService : Service() {
                         val tr = currentTrack
                         val dur = player.duration
                         if (tr != null && dur > 15_000L && dur != C.TIME_UNSET && tailScanRequestedForId != tr.id) {
-                            scheduleTailSilenceScan(tr, dur)
+                            scheduleTailSilenceScanDeferred(tr, dur)
                         }
                         updateMediaMetadata()
                         updatePlaybackState()
-                        refreshNotification()
+                        if (!isStoppingForExit) refreshNotification()
                         updateWidget()
+                    } else if (playbackState == Player.STATE_IDLE || playbackState == Player.STATE_ENDED) {
+                        if (!player.playWhenReady) {
+                            isPlayingNow = false
+                            MusicTileService.requestSync(this@MusicPlaybackService)
+                        }
                     }
                 }
 
+                override fun onPlayerError(error: PlaybackException) {
+                    isPlayingNow = false
+                    updatePlaybackState()
+                    if (!isStoppingForExit) refreshNotification()
+                    updateWidget()
+                    MusicTileService.requestSync(this@MusicPlaybackService)
+                    onPlayStateChangedListener?.invoke(false)
+                }
+
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
-                    isPlayingNow = isPlaying
+                    val bufferingPlay = player.playWhenReady && player.playbackState == Player.STATE_BUFFERING
+                    isPlayingNow = isPlaying || bufferingPlay
                     updatePlaybackState()
                     if (isPlaying) {
                         isStoppingForExit = false
@@ -351,6 +398,8 @@ class MusicPlaybackService : Service() {
                         runCatching {
                             if (wakeLock?.isHeld == false) wakeLock?.acquire(24 * 60 * 60 * 1000L)
                         }
+                    } else if (!bufferingPlay) {
+                        runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
                     }
                 }
             })
@@ -433,6 +482,27 @@ class MusicPlaybackService : Service() {
                 scheduleTailSilenceScan(tr, dur)
             }
         }
+    }
+
+    private fun cancelDeferredTailScan() {
+        tailScanDelayRunnable?.let { mainHandler.removeCallbacks(it) }
+        tailScanDelayRunnable = null
+    }
+
+    private fun scheduleTailSilenceScanDeferred(track: Track, knownDurationMs: Long) {
+        if (!store.gaplessSkipSilenceEnabled || knownDurationMs <= 15_000L) return
+        if (tailTrimCache.containsKey(track.id)) {
+            scheduleTailSilenceScan(track, knownDurationMs)
+            return
+        }
+        cancelDeferredTailScan()
+        val r = Runnable {
+            if (currentTrack?.id == track.id && tailScanRequestedForId != track.id) {
+                scheduleTailSilenceScan(track, knownDurationMs)
+            }
+        }
+        tailScanDelayRunnable = r
+        mainHandler.postDelayed(r, 1800L)
     }
 
     private fun scheduleTailSilenceScan(track: Track, knownDurationMs: Long) {
@@ -690,31 +760,36 @@ class MusicPlaybackService : Service() {
         fadeRunnable = null
     }
 
-    fun playWithOptionalFade() {
+    fun playWithOptionalFade(instant: Boolean = false) {
         isStoppingForExit = false
         cancelFade()
         runCatching { mediaSession.isActive = true }
         if (player.playbackState == Player.STATE_IDLE && player.mediaItemCount > 0) {
             player.prepare()
+        } else if (player.playbackState == Player.STATE_ENDED && player.mediaItemCount > 0) {
+            player.seekTo(0L)
         }
+        isPlayingNow = true
         ensureForegroundSafe()
-        if (!store.fadeTransitionEnabled) {
+        if (instant || !store.fadeTransitionEnabled) {
             applyEffectiveVolume()
             player.play()
+            MusicTileService.requestSync(this)
             return
         }
         val target = targetBaseVolume()
-        player.volume = 0f
+        player.volume = target * 0.30f
         player.play()
+        MusicTileService.requestSync(this)
         var step = 0
-        val totalSteps = 10
+        val totalSteps = 4
         val r = object : Runnable {
             override fun run() {
                 step++
-                val frac = (step.toFloat() / totalSteps).coerceIn(0f, 1f)
+                val frac = (0.30f + 0.70f * (step.toFloat() / totalSteps)).coerceIn(0f, 1f)
                 player.volume = target * frac
-                if (step < totalSteps && player.isPlaying) {
-                    mainHandler.postDelayed(this, 35L)
+                if (step < totalSteps && player.playWhenReady) {
+                    mainHandler.postDelayed(this, 25L)
                 } else {
                     applyEffectiveVolume()
                     fadeRunnable = null
@@ -722,26 +797,30 @@ class MusicPlaybackService : Service() {
             }
         }
         fadeRunnable = r
-        mainHandler.post(r)
+        mainHandler.postDelayed(r, 25L)
     }
 
-    fun pauseWithOptionalFade() {
+    fun pauseWithOptionalFade(instant: Boolean = false) {
         cancelFade()
         store.flushStatsNow()
-        if (!store.fadeTransitionEnabled || !player.isPlaying) {
+        if (instant || !store.fadeTransitionEnabled || !player.isPlaying) {
+            isPlayingNow = false
             player.pause()
+            MusicTileService.requestSync(this)
             return
         }
+        isPlayingNow = false
+        MusicTileService.requestSync(this)
         val startVol = player.volume
         var step = 0
-        val totalSteps = 8
+        val totalSteps = 4
         val r = object : Runnable {
             override fun run() {
                 step++
                 val frac = 1f - (step.toFloat() / totalSteps).coerceIn(0f, 1f)
                 player.volume = startVol * frac
                 if (step < totalSteps) {
-                    mainHandler.postDelayed(this, 30L)
+                    mainHandler.postDelayed(this, 20L)
                 } else {
                     player.pause()
                     applyEffectiveVolume()
@@ -750,7 +829,7 @@ class MusicPlaybackService : Service() {
             }
         }
         fadeRunnable = r
-        mainHandler.post(r)
+        mainHandler.postDelayed(r, 20L)
     }
 
     fun getOrCreateEqualizer(): Equalizer? {
@@ -792,19 +871,53 @@ class MusicPlaybackService : Service() {
         applyEffectiveVolume()
     }
 
-    fun playQueue(tracks: List<Track>, startIndex: Int = 0, startPositionMs: Long = 0L) {
+    fun playQueue(tracks: List<Track>, startIndex: Int = 0, startPositionMs: Long = 0L, instant: Boolean = false) {
         if (tracks.isEmpty()) return
         val safeIdx = startIndex.coerceIn(0, tracks.lastIndex)
+        val safePos = startPositionMs.coerceAtLeast(0L)
+        val target = tracks[safeIdx]
+        val gen = queueGeneration.incrementAndGet()
         clearAbLoop()
+
+        if (tracks.size <= 30) {
+            mutableQueue.clear()
+            mutableQueue.addAll(tracks)
+            val items = tracks.map { MediaItem.fromUri(it.uri) }
+            player.setMediaItems(items, safeIdx, safePos)
+            player.prepare()
+            applyEffectiveVolume()
+            playWithOptionalFade(instant = instant)
+            handleNewTrack(target)
+            onQueueChangedListener?.invoke()
+            return
+        }
+
+        // Large queue fast path: start the target track immediately with 1 MediaItem,
+        // then attach surrounding items seamlessly on the next frame with zero audio interruption.
         mutableQueue.clear()
-        mutableQueue.addAll(tracks)
-        val items = tracks.map { MediaItem.fromUri(it.uri) }
-        player.setMediaItems(items, safeIdx, startPositionMs.coerceAtLeast(0L))
+        mutableQueue.add(target)
+        player.setMediaItem(MediaItem.fromUri(target.uri), safePos)
         player.prepare()
         applyEffectiveVolume()
-        playWithOptionalFade()
-        handleNewTrack(tracks[safeIdx])
+        playWithOptionalFade(instant = instant)
+        handleNewTrack(target)
         onQueueChangedListener?.invoke()
+
+        val beforeTracks = if (safeIdx > 0) tracks.subList(0, safeIdx).toList() else emptyList()
+        val afterTracks = if (safeIdx < tracks.lastIndex) tracks.subList(safeIdx + 1, tracks.size).toList() else emptyList()
+        mainHandler.post {
+            if (queueGeneration.get() != gen || !::player.isInitialized || isStoppingForExit) return@post
+            if (mutableQueue.size != 1 || mutableQueue[0].id != target.id) return@post
+            if (beforeTracks.isNotEmpty()) {
+                mutableQueue.addAll(0, beforeTracks)
+                player.addMediaItems(0, beforeTracks.map { MediaItem.fromUri(it.uri) })
+            }
+            if (afterTracks.isNotEmpty()) {
+                mutableQueue.addAll(afterTracks)
+                player.addMediaItems(afterTracks.map { MediaItem.fromUri(it.uri) })
+            }
+            onQueueChangedListener?.invoke()
+        }
     }
 
     fun playNextList(tracks: List<Track>) {
@@ -888,9 +1001,10 @@ class MusicPlaybackService : Service() {
             track.durationMs
         }
         if (dur > 15_000L) {
-            scheduleTailSilenceScan(track, dur)
+            scheduleTailSilenceScanDeferred(track, dur)
         }
         store.lastTrackId = track.id
+        store.saveLastTrack(track)
         store.incrementPlayCount(track.id)
         val theme = MusicThemes.PRESETS.getOrElse(store.themeIndex) { MusicThemes.PRESETS.first() }
         AlbumArtLoader.loadAsync(this, track.uriString, theme) { bmp ->
@@ -937,9 +1051,11 @@ class MusicPlaybackService : Service() {
     }
 
     fun stopPlaybackAndClose(exitApp: Boolean = false) {
+        queueGeneration.incrementAndGet()
         isStoppingForExit = true
         isPlayingNow = false
         cancelFade()
+        cancelDeferredTailScan()
         mainHandler.removeCallbacks(progressPushRunnable)
         store.flushStatsNow()
         if (::player.isInitialized) {
@@ -977,22 +1093,8 @@ class MusicPlaybackService : Service() {
         when (intent?.action) {
             ACTION_PREV -> if (mutableQueue.isNotEmpty()) player.seekToPreviousMediaItem()
             ACTION_NEXT -> if (mutableQueue.isNotEmpty()) player.seekToNextMediaItem()
-            ACTION_TOGGLE -> {
-                if (player.isPlaying) {
-                    pauseWithOptionalFade()
-                } else if (currentTrack != null) {
-                    mediaSession.isActive = true
-                    playWithOptionalFade()
-                } else {
-                    val cached = store.loadCachedTracks()
-                    if (cached.isNotEmpty()) {
-                        mediaSession.isActive = true
-                        val lastId = store.lastTrackId
-                        val startIdx = cached.indexOfFirst { it.id == lastId }.coerceAtLeast(0)
-                        playQueue(cached, startIdx, if (startIdx > 0 || cached[0].id == lastId) store.lastTrackPosMs else 0L)
-                    }
-                }
-            }
+            ACTION_TOGGLE -> handleToggleAction(instant = false)
+            ACTION_TILE_TOGGLE -> handleToggleAction(instant = true)
             ACTION_LIKE -> toggleTagFromService(PlaylistTag.LIKE)
             ACTION_STAR -> toggleTagFromService(PlaylistTag.STAR)
             ACTION_NIGHT -> toggleTagFromService(PlaylistTag.NIGHT)
@@ -1002,6 +1104,79 @@ class MusicPlaybackService : Service() {
             ACTION_STOP -> stopPlaybackAndClose()
         }
         return START_NOT_STICKY
+    }
+
+    fun handleToggleAction(instant: Boolean = false) {
+        if (!::player.isInitialized) return
+        if (player.isPlaying || (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING)) {
+            pauseWithOptionalFade(instant = instant)
+        } else if (currentTrack != null && player.mediaItemCount > 0) {
+            mediaSession.isActive = true
+            playWithOptionalFade(instant = instant)
+        } else {
+            startInstantColdPlayback(instant = instant)
+        }
+    }
+
+    private fun startInstantColdPlayback(instant: Boolean) {
+        val lastTrack = store.loadLastTrack()
+        val resumePos = store.lastTrackPosMs.coerceAtLeast(0L)
+        if (lastTrack != null) {
+            val gen = queueGeneration.incrementAndGet()
+            mediaSession.isActive = true
+            clearAbLoop()
+            mutableQueue.clear()
+            mutableQueue.add(lastTrack)
+            player.setMediaItem(MediaItem.fromUri(lastTrack.uri), resumePos)
+            player.prepare()
+            applyEffectiveVolume()
+            playWithOptionalFade(instant = instant)
+            handleNewTrack(lastTrack)
+            onQueueChangedListener?.invoke()
+
+            // Attach the full cached queue in background without interrupting playback
+            queueLoaderExecutor.execute {
+                val cached = store.loadCachedTracks()
+                if (cached.size <= 1) return@execute
+                val idx = cached.indexOfFirst { it.id == lastTrack.id }
+                if (idx < 0) return@execute
+                val beforeTracks = if (idx > 0) cached.subList(0, idx).toList() else emptyList()
+                val afterTracks = if (idx < cached.lastIndex) cached.subList(idx + 1, cached.size).toList() else emptyList()
+                mainHandler.post {
+                    if (queueGeneration.get() != gen || !::player.isInitialized || isStoppingForExit) return@post
+                    if (mutableQueue.size != 1 || mutableQueue[0].id != lastTrack.id) return@post
+                    if (beforeTracks.isNotEmpty()) {
+                        mutableQueue.addAll(0, beforeTracks)
+                        player.addMediaItems(0, beforeTracks.map { MediaItem.fromUri(it.uri) })
+                    }
+                    if (afterTracks.isNotEmpty()) {
+                        mutableQueue.addAll(afterTracks)
+                        player.addMediaItems(afterTracks.map { MediaItem.fromUri(it.uri) })
+                    }
+                    onQueueChangedListener?.invoke()
+                }
+            }
+            return
+        }
+
+        // First-time fallback before last_track_json exists: load cached library off the main thread
+        val gen = queueGeneration.incrementAndGet()
+        queueLoaderExecutor.execute {
+            val cached = store.loadCachedTracks()
+            mainHandler.post {
+                if (queueGeneration.get() != gen || !::player.isInitialized || isStoppingForExit) return@post
+                if (cached.isNotEmpty()) {
+                    mediaSession.isActive = true
+                    val lastId = store.lastTrackId
+                    val startIdx = cached.indexOfFirst { it.id == lastId }.coerceAtLeast(0)
+                    val pos = if (startIdx > 0 || cached[0].id == lastId) store.lastTrackPosMs else 0L
+                    playQueue(cached, startIdx, pos, instant = instant)
+                } else {
+                    isPlayingNow = false
+                    MusicTileService.requestSync(this@MusicPlaybackService)
+                }
+            }
+        }
     }
 
     private fun updateWidget() {
@@ -1150,7 +1325,10 @@ class MusicPlaybackService : Service() {
         isPlayingNow = false
         if (activeInstance === this) activeInstance = null
         MusicTileService.requestSync(this)
+        queueGeneration.incrementAndGet()
+        cancelDeferredTailScan()
         tailScanToken.incrementAndGet()
+        runCatching { queueLoaderExecutor.shutdownNow() }
         runCatching { tailExecutor.shutdownNow() }
         store.flushStatsNow()
         runCatching { unregisterReceiver(systemVolumeReceiver) }
